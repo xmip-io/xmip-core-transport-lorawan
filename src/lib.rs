@@ -99,7 +99,7 @@ use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
 use transport::{Acknowledgement, ArrivalIdentity, Arrived, Configured, Directions};
 #[cfg(feature = "default")]
-use transport::{Secured, Transport, secured};
+use transport::{Presenting, Transport};
 
 /// Why a frame up cannot be acknowledged after the receive cycle.
 #[cfg(feature = "default")]
@@ -145,7 +145,9 @@ pub struct LorawanTransport {
     /// The session keys it was built with, as `Keys::to_hex` writes them,
     /// where its Location names no secret: a loopback's.
     kept: String,
-    secured: Option<Secured>,
+    /// The Location's own secret holding the session keys, read as each
+    /// Stream is sent.
+    presenting: Option<Presenting>,
     confirmed: bool,
     /// Where a downlink is sent: in hertz, and at which data rate.
     frequency: u32,
@@ -170,7 +172,7 @@ impl LorawanTransport {
             session: Arc::new(Mutex::new(NetworkServer::new(dev_addr))),
             dev_addr,
             kept: String::new(),
-            secured: None,
+            presenting: None,
             confirmed: false,
             frequency: u32::try_from(DEFAULT_FREQUENCY).unwrap_or(u32::MAX),
             data_rate: DEFAULT_DATA_RATE.to_string(),
@@ -196,7 +198,8 @@ impl LorawanTransport {
     /// The session keys, read now from the secret its Location names, or
     /// those it was built with.
     fn keys(&self) -> Result<Keys> {
-        let held = secured::presented(self.secured.as_ref(), &self.kept, "lorawan")?;
+        let held =
+            transport::presenting::presented(self.presenting.as_ref(), &self.kept, "lorawan")?;
         Keys::from_hex(&held)
     }
 

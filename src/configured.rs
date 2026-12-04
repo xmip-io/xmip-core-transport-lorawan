@@ -7,7 +7,7 @@
 use std::sync::{Arc, Mutex};
 
 use transport::error::Result;
-use transport::{Configured, Secured, Sharing};
+use transport::{Configured, Presenting, Sharing};
 use xcore::settings::{Read, Settings};
 
 use crate::{Gateways, LorawanTransport, NetworkServer, declaration};
@@ -58,10 +58,16 @@ impl Configured for LorawanTransport {
         self
     }
 
-    /// The secret holding the session's keys, read as each Stream is sent
-    /// and as each receive opens the first frame it takes.
-    fn secured_by(mut self, secured: Secured) -> Result<Self> {
-        self.secured = Some(secured);
+    /// None: the session keys are the device's session, shared with it
+    /// when it was personalized, not an identity Xmip presents to a Party,
+    /// so a Location of it presents its own secret alone and a Party named
+    /// on its Send Port or Group is passed over (ADR-0019 clause 3).
+    const FRAMES: &'static [transport::Frame] = &[];
+
+    /// The Location's own secret holding the session's keys, read as each
+    /// Stream is sent and as each receive opens the first frame it takes.
+    fn presenting(mut self, presenting: Presenting) -> Result<Self> {
+        self.presenting = Some(presenting);
         Ok(self)
     }
 
@@ -179,9 +185,9 @@ mod tests {
     #[test]
     fn the_session_keys_are_the_secret_a_location_names_read_as_it_sends() {
         let kept = Arc::new(Kept::default());
-        let secured = kept.secured("partner-x.sensor");
+        let own = kept.presenting("partner-x.sensor");
         let node = LorawanTransport::loopback()
-            .secured_by(secured)
+            .presenting(own)
             .expect("presents its keys")
             .timing_out_after(Duration::from_millis(50));
         let unset = node.send_stream(b"x").expect_err("not set");
