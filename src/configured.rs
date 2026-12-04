@@ -131,6 +131,12 @@ mod tests {
         assert_eq!(received.timeout, DEFAULT_TIMEOUT, "the default it declares");
         assert_eq!(received.data_rate, DEFAULT_DATA_RATE);
         assert!(matches!(received.waiting(), transport::Waiting::Waits(_)));
+        let over = received.listens_over();
+        assert_eq!(
+            over,
+            transport::Carrier::Udp,
+            "the gateways forward over UDP"
+        );
 
         let Err(refused) = LorawanTransport::open("gateway", Applies::Receive, &sent) else {
             panic!("a Receive Location sends nothing confirmed");

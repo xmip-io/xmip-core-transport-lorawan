@@ -331,6 +331,10 @@ impl Transport for LorawanTransport {
         transport::Waiting::Waits("a read of the gateways' socket waits for an uplink")
     }
 
+    fn listens_over(&self) -> transport::Carrier {
+        transport::Carrier::Udp
+    }
+
     /// A timeout with nothing whole is not an error: an empty vector.
     /// Acceptance is at-most-once ([`AT_MOST_ONCE_UP`]).
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
