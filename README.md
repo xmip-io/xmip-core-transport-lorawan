@@ -1,6 +1,6 @@
 # xmip-core-transport-lorawan
 
-LoRaWAN transport: a node is the network server its gateways point at over Semtech's UDP packet forwarder protocol, version 2; the MAC frame both ways, confirmed or not, its FRMPayload under AES-128 and CMAC MIC, a long Stream in fragments; a packet forwarder and a device of its own stand in for gateway and radio. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+LoRaWAN transport: a node is the network server its gateways point at over Semtech's UDP packet forwarder protocol, version 2; the MAC frame both ways, confirmed or not, its FRMPayload under AES-128 and CMAC MIC, a long Stream in fragments; a packet forwarder and a device of its own stand in for gateway and radio. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
 ## A gateway points at a node
 
@@ -108,4 +108,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

@@ -3,7 +3,7 @@ name = "xmip-core-transport-lorawan"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-lorawan"
+repository = "https://github.com/xmip-io/xmip-core-transport-lorawan"
 description = "LoRaWAN transport: a node is the network server its gateways point at over Semtech's UDP packet forwarder protocol, version 2; the MAC frame both ways, confirmed or not, its FRMPayload under AES-128 and CMAC MIC, a long Stream in fragments; a packet forwarder and a device of its own stand in for gateway and radio. A xmip-core-transport technology."
 publish.workspace = true
 
