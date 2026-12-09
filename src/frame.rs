@@ -60,17 +60,22 @@ impl Keys {
                  32 and then the application session key's, in the secret its Location names",
             )
         };
+        #[expect(
+            clippy::map_err_ignore,
+            reason = "the decoder's error names what it read, and what it read is the secret"
+        )]
         let bytes = codec::hex::decode(text.trim()).map_err(|_| refused())?;
-        let (nwk, app) = bytes.split_at_checked(BLOCK).ok_or_else(refused)?;
+        let (nwk_s_key, app) = bytes.split_first_chunk::<BLOCK>().ok_or_else(refused)?;
+        let app_s_key = app.as_array::<BLOCK>().ok_or_else(refused)?;
         Ok(Self {
-            nwk_s_key: nwk.try_into().map_err(|_| refused())?,
-            app_s_key: app.try_into().map_err(|_| refused())?,
+            nwk_s_key: *nwk_s_key,
+            app_s_key: *app_s_key,
         })
     }
 
     /// The keys as [`Keys::from_hex`] reads them.
     #[must_use]
-    pub fn to_hex(&self) -> String {
+    pub fn to_hex(self) -> String {
         codec::hex::encode(&[self.nwk_s_key, self.app_s_key].concat())
     }
 }
@@ -210,22 +215,21 @@ impl Frame {
 
     /// The frame as the air carries it: payload encrypted, MIC appended.
     ///
-    /// # Panics
-    /// Where its payload is over [`MAX_FRM_PAYLOAD`], which [`Frame::new`]
-    /// refuses: a frame built around it.
-    #[must_use]
-    pub fn seal(&self, keys: &Keys) -> Vec<u8> {
+    /// # Errors
+    /// Where its payload is longer than a frame carries, which
+    /// [`Frame::new`] refuses: a frame built around it.
+    pub fn seal(&self, keys: &Keys) -> Result<Vec<u8>> {
         let mut out = self.head();
         out.extend(aes::counter(
             &self.payload_key(keys),
             &self.block(0x01, 0),
             &self.payload,
-        ));
+        )?);
         let covered = self
             .covered(&out)
-            .expect("a frame should carry at most MAX_FRM_PAYLOAD, as Frame::new holds it");
+            .ok_or_else(|| protocol_error("more FRMPayload than one frame carries"))?;
         out.extend_from_slice(&aes::cmac(&keys.nwk_s_key, &covered)[..MIC]);
-        out
+        Ok(out)
     }
 
     /// The frame `bytes` carry, MIC checked and payload decrypted, given the
@@ -237,23 +241,24 @@ impl Frame {
     /// crate does not carry, or a MIC that does not check — a frame under
     /// another key, or tampered with.
     pub fn open(bytes: &[u8], keys: &Keys, fcnt_high: u16) -> Result<Self> {
-        if bytes.len() < HEAD + MIC {
-            return Err(protocol_error("a frame cut off before its MIC"));
-        }
-        let (body, mic) = bytes.split_at(bytes.len() - MIC);
-        let mtype = MType::from_bits(body[0] >> 5)?;
-        let fctrl = body[5];
-        let options = HEAD + usize::from(fctrl & FOPTS_LEN);
-        if body.len() < options {
-            return Err(protocol_error("a frame cut off inside its options"));
-        }
-        let fcnt = u32::from(fcnt_high) << 16 | u32::from(u16::from_le_bytes([body[6], body[7]]));
+        let cut = || protocol_error("a frame cut off before its MIC");
+        let (body, mic) = bytes.split_last_chunk::<MIC>().ok_or_else(cut)?;
+        let (&[mhdr, a0, a1, a2, a3, fctrl, low, high], after) =
+            body.split_first_chunk::<HEAD>().ok_or_else(cut)?;
+        let mtype = MType::from_bits(mhdr >> 5)?;
+        // Its options, then its port and payload: none where it is bare.
+        let (_options, rest) = after
+            .split_at_checked(usize::from(fctrl & FOPTS_LEN))
+            .ok_or_else(|| protocol_error("a frame cut off inside its options"))?;
+        let (port, sealed) = rest
+            .split_first()
+            .map_or((0, &[][..]), |(&port, sealed)| (port, sealed));
         let mut frame = Self {
             mtype,
-            dev_addr: u32::from_le_bytes([body[1], body[2], body[3], body[4]]),
+            dev_addr: u32::from_le_bytes([a0, a1, a2, a3]),
             ack: fctrl & ACK != 0,
-            fcnt,
-            port: body.get(options).copied().unwrap_or(0),
+            fcnt: u32::from(fcnt_high) << 16 | u32::from(u16::from_le_bytes([low, high])),
+            port,
             payload: Vec::new(),
         };
         let covered = frame
@@ -262,9 +267,7 @@ impl Frame {
         if !aes::verifies(&keys.nwk_s_key, &covered, mic) {
             return Err(protocol_error("a MIC that does not check"));
         }
-        if let Some(sealed) = body.get(options + 1..) {
-            frame.payload = aes::counter(&frame.payload_key(keys), &frame.block(0x01, 0), sealed);
-        }
+        frame.payload = aes::counter(&frame.payload_key(keys), &frame.block(0x01, 0), sealed)?;
         Ok(frame)
     }
 }
@@ -290,15 +293,20 @@ pub fn fcnt_high_after(last: Option<u32>) -> Result<u16> {
 /// is no data frame this crate carries.
 #[must_use]
 pub fn dev_addr_of(bytes: &[u8]) -> Option<u32> {
-    if bytes.len() < HEAD + MIC {
-        return None;
-    }
-    MType::from_bits(bytes[0] >> 5).ok()?;
-    Some(u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]))
+    let (body, _mic) = bytes.split_last_chunk::<MIC>()?;
+    let &[mhdr, a0, a1, a2, a3, ..] = body.first_chunk::<HEAD>()?;
+    MType::from_bits(mhdr >> 5).ok()?;
+    Some(u32::from_le_bytes([a0, a1, a2, a3]))
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::indexing_slicing,
+    reason = "a test reads the bytes it sealed, where a wrong index fails the test"
+)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn keys() -> Keys {
@@ -312,7 +320,7 @@ mod tests {
     fn a_sealed_frame_opens_under_the_same_keys_and_counter() {
         let frame =
             Frame::new(MType::ConfirmedUp, 0x2601_1b2c, 0x0001_0007, 1, b"21.5 C").expect("frame");
-        let bytes = frame.seal(&keys());
+        let bytes = frame.seal(&keys()).expect("sealed");
         assert_eq!(bytes[0], 0x80, "confirmed up");
         assert_eq!(
             &bytes[1..5],
@@ -324,16 +332,18 @@ mod tests {
         assert_ne!(&bytes[9..15], b"21.5 C", "encrypted");
         assert_eq!(Frame::open(&bytes, &keys(), 1).expect("open"), frame);
         assert_eq!(dev_addr_of(&bytes), Some(0x2601_1b2c));
-        assert!(
-            Frame::open(&bytes, &keys(), 0).is_err(),
+        assert_matches!(
+            Frame::open(&bytes, &keys(), 0),
+            Err(_),
             "the wrong high bits"
         );
         let other = Keys {
             nwk_s_key: [0x33; BLOCK],
             ..keys()
         };
-        assert!(
-            Frame::open(&bytes, &other, 1).is_err(),
+        assert_matches!(
+            Frame::open(&bytes, &other, 1),
+            Err(_),
             "another network's key"
         );
     }
@@ -341,19 +351,21 @@ mod tests {
     #[test]
     fn what_is_not_a_frame_is_refused() {
         let frame = Frame::new(MType::UnconfirmedDown, 1, 0, 1, b"").expect("frame");
-        let bytes = frame.acknowledging().seal(&keys());
+        let bytes = frame.acknowledging().seal(&keys()).expect("sealed");
         assert_eq!(bytes[5], ACK);
         assert!(Frame::open(&bytes, &keys(), 0).expect("open").ack);
-        assert!(Frame::open(&bytes[..11], &keys(), 0).is_err(), "cut off");
+        assert_matches!(Frame::open(&bytes[..11], &keys(), 0), Err(_), "cut off");
         let mut bad = bytes.clone();
-        bad[bytes.len() - 1] ^= 1;
-        assert!(Frame::open(&bad, &keys(), 0).is_err(), "MIC");
+        if let Some(last) = bad.last_mut() {
+            *last ^= 1;
+        }
+        assert_matches!(Frame::open(&bad, &keys(), 0), Err(_), "MIC");
         let mut join = bytes;
         join[0] = 0x00;
-        assert!(Frame::open(&join, &keys(), 0).is_err(), "a join request");
+        assert_matches!(Frame::open(&join, &keys(), 0), Err(_), "a join request");
         assert_eq!(dev_addr_of(&join), None, "no data frame");
-        assert!(Frame::new(MType::UnconfirmedUp, 1, 0, 1, &[0; 223]).is_err());
-        assert!(Frame::new(MType::UnconfirmedUp, 1, 0, 1, &[0; 222]).is_ok());
+        assert_matches!(Frame::new(MType::UnconfirmedUp, 1, 0, 1, &[0; 223]), Err(_));
+        assert_matches!(Frame::new(MType::UnconfirmedUp, 1, 0, 1, &[0; 222]), Ok(_));
         let long = Frame::open(&[0x40; 260], &keys(), 0).expect_err("too long");
         assert!(long.message.contains("longer"), "{long}");
     }
@@ -363,7 +375,7 @@ mod tests {
         assert_eq!(fcnt_high_after(None).expect("the first"), 0);
         assert_eq!(fcnt_high_after(Some(0xffff)).expect("carried"), 1);
         assert_eq!(fcnt_high_after(Some(0x0002_0007)).expect("the same"), 2);
-        assert!(fcnt_high_after(Some(u32::MAX)).is_err(), "the last counter");
+        assert_matches!(fcnt_high_after(Some(u32::MAX)), Err(_), "the last counter");
     }
 
     #[test]
@@ -371,7 +383,7 @@ mod tests {
         let bare = Frame::new(MType::UnconfirmedUp, 9, 3, 0, b"")
             .expect("frame")
             .acknowledging();
-        let bytes = bare.seal(&keys());
+        let bytes = bare.seal(&keys()).expect("sealed");
         assert_eq!(bytes.len(), HEAD + MIC, "no port, no payload");
         assert_eq!(Frame::open(&bytes, &keys(), 0).expect("open"), bare);
 
@@ -384,11 +396,7 @@ mod tests {
         let port = body.split_off(HEAD);
         body.extend([0x02, 0x0d]);
         body.extend(port);
-        body.extend(aes::counter(
-            &keys().app_s_key,
-            &sent.block(0x01, 0),
-            b"abc",
-        ));
+        body.extend(aes::counter(&keys().app_s_key, &sent.block(0x01, 0), b"abc").expect("sealed"));
         let covered = sent.covered(&body).expect("covered");
         body.extend_from_slice(&aes::cmac(&keys().nwk_s_key, &covered)[..MIC]);
         let opened = Frame::open(&body, &keys(), 0).expect("options skipped");
@@ -400,8 +408,9 @@ mod tests {
     #[test]
     fn port_zero_is_under_the_network_key() {
         let commands = Frame::new(MType::UnconfirmedDown, 9, 0, 0, &[0x02]).expect("frame");
-        let bytes = commands.seal(&keys());
-        let under_app = aes::counter(&keys().app_s_key, &commands.block(0x01, 0), &[0x02]);
+        let bytes = commands.seal(&keys()).expect("sealed");
+        let under_app =
+            aes::counter(&keys().app_s_key, &commands.block(0x01, 0), &[0x02]).expect("sealed");
         assert_ne!(bytes[9..10], under_app[..], "not the application key");
         assert_eq!(Frame::open(&bytes, &keys(), 0).expect("open"), commands);
     }

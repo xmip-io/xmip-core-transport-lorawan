@@ -8,6 +8,7 @@
 use aes::Aes128;
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use cmac::{Cmac, Mac};
+use transport::error::{Result, protocol_error};
 
 /// One block, and one key: sixteen bytes.
 pub const BLOCK: usize = 16;
@@ -44,21 +45,24 @@ pub fn verifies(key: &[u8; BLOCK], message: &[u8], mic: &[u8]) -> bool {
 /// block `first` with its last byte counting from one: `LoRaWAN`'s `FRMPayload`
 /// encryption, which is its own inverse.
 ///
-/// # Panics
+/// # Errors
 /// Where `bytes` is over 255 blocks, more than the counting byte holds: a
-/// frame carries at most 255 bytes.
-#[must_use]
-pub fn counter(key: &[u8; BLOCK], first: &[u8; BLOCK], bytes: &[u8]) -> Vec<u8> {
+/// frame carries at most 255 bytes, so only a payload no frame carries.
+pub fn counter(key: &[u8; BLOCK], first: &[u8; BLOCK], bytes: &[u8]) -> Result<Vec<u8>> {
     let cipher = Aes128::new(&Array::from(*key));
     let mut out = Vec::with_capacity(bytes.len());
-    for (index, chunk) in bytes.chunks(BLOCK).enumerate() {
-        let mut block = Array::from(*first);
-        block[BLOCK - 1] = u8::try_from(index + 1)
-            .expect("bytes should be at most 255 blocks, as a frame's at most 255 bytes are");
+    let mut index = 0_u8;
+    for chunk in bytes.chunks(BLOCK) {
+        index = index
+            .checked_add(1)
+            .ok_or_else(|| protocol_error("more than 255 blocks under one counter"))?;
+        let mut counted = *first;
+        counted[BLOCK - 1] = index;
+        let mut block = Array::from(counted);
         cipher.encrypt_block(&mut block);
         out.extend(chunk.iter().zip(block.iter()).map(|(b, s)| b ^ s));
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -132,9 +136,14 @@ mod tests {
     fn the_counter_stream_is_its_own_inverse() {
         let first = [1, 0, 0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 7, 0, 0, 0, 0, 0];
         let plain: Vec<u8> = (0..50).collect();
-        let cipher = counter(&KEY, &first, &plain);
+        let cipher = counter(&KEY, &first, &plain).expect("fifty bytes are four blocks");
         assert_ne!(cipher, plain);
-        assert_eq!(counter(&KEY, &first, &cipher), plain);
-        assert_eq!(counter(&KEY, &first, &[]), [] as [u8; 0]);
+        assert_eq!(counter(&KEY, &first, &cipher).expect("four blocks"), plain);
+        assert_eq!(
+            counter(&KEY, &first, &[]).expect("no blocks"),
+            [] as [u8; 0]
+        );
+        let refused = counter(&KEY, &first, &[0; 256 * BLOCK]);
+        assert!(refused.is_err_and(|e| e.to_string().contains("255 blocks")));
     }
 }

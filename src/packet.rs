@@ -287,6 +287,8 @@ fn payload(value: &Value) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     /// The first packet of `PROTOCOL.TXT`'s example in section 4, but its
@@ -300,8 +302,9 @@ mod tests {
     #[test]
     fn the_protocols_own_example_is_read() {
         let packets = heard(EXAMPLE.as_bytes()).expect("read");
-        assert_eq!(packets.len(), 1);
-        let packet = &packets[0];
+        let [packet] = packets.as_slice() else {
+            panic!("one packet, not {}", packets.len());
+        };
         assert_eq!((packet.tmst, packet.freq), (3_512_348_611, 866.349_812));
         assert_eq!(
             (packet.modu.as_str(), packet.datr.as_str()),
@@ -312,8 +315,8 @@ mod tests {
         assert_eq!(packet.data.len(), 32);
         let stat = heard(br#"{"stat":{"rxnb":2}}"#).expect("stat alone");
         assert!(stat.is_empty(), "{stat:?}");
-        assert!(heard(b"[]").is_err(), "not an object");
-        assert!(heard(br#"{"rxpk":[{"tmst":1}]}"#).is_err(), "no freq");
+        assert_matches!(heard(b"[]"), Err(_), "not an object");
+        assert_matches!(heard(br#"{"rxpk":[{"tmst":1}]}"#), Err(_), "no freq");
     }
 
     #[test]
@@ -341,7 +344,7 @@ mod tests {
             "{written}"
         );
         assert_eq!(Txpk::read(&now.written()).expect("read"), now);
-        assert!(Txpk::read(br#"{"txpk":{"freq":1}}"#).is_err(), "no modu");
+        assert_matches!(Txpk::read(br#"{"txpk":{"freq":1}}"#), Err(_), "no modu");
     }
 
     #[test]
@@ -352,6 +355,6 @@ mod tests {
         assert_eq!(refusal(late).expect("late").as_deref(), Some("TOO_LATE"));
         let warned = br#"{"txpk_ack":{"warn":"TX_POWER","value":14}}"#;
         assert_eq!(refusal(warned).expect("a warning"), None);
-        assert!(refusal(b"no").is_err());
+        assert_matches!(refusal(b"no"), Err(_));
     }
 }

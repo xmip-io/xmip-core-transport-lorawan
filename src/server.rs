@@ -90,7 +90,8 @@ impl NetworkServer {
             self.complete.push_back(Whole { port, fcnt, bytes });
         }
         self.fcnt_up = Some(fcnt);
-        self.last_up = bytes.to_vec();
+        self.last_up.clear();
+        self.last_up.extend_from_slice(bytes);
         let answer = if frame.mtype.is_confirmed() {
             let ack = Frame::new(
                 MType::UnconfirmedDown,
@@ -99,7 +100,7 @@ impl NetworkServer {
                 PORT_COMMANDS,
                 &[],
             )?;
-            Some(self.sealed(&ack.acknowledging(), keys))
+            Some(self.sealed(&ack.acknowledging(), keys)?)
         } else {
             None
         };
@@ -110,7 +111,7 @@ impl NetworkServer {
     /// `keys` with the next counter down.
     ///
     /// # Errors
-    /// More than one frame carries.
+    /// More than one frame carries, or the counter down at its last value.
     pub fn downlink(
         &mut self,
         mtype: MType,
@@ -119,13 +120,19 @@ impl NetworkServer {
         keys: &Keys,
     ) -> Result<Vec<u8>> {
         let frame = Frame::new(mtype, self.dev_addr, self.fcnt_down, port, bytes)?;
-        Ok(self.sealed(&frame, keys))
+        self.sealed(&frame, keys)
     }
 
-    /// `frame` sealed, its counter spent.
-    fn sealed(&mut self, frame: &Frame, keys: &Keys) -> Vec<u8> {
-        self.fcnt_down += 1;
-        frame.seal(keys)
+    /// `frame` sealed, its counter spent; refused once the counter down is
+    /// at its last value, for a counter used twice reuses its key stream.
+    fn sealed(&mut self, frame: &Frame, keys: &Keys) -> Result<Vec<u8>> {
+        let next = self
+            .fcnt_down
+            .checked_add(1)
+            .ok_or_else(|| protocol_error("a session's frame counter down at its last value"))?;
+        let sealed = frame.seal(keys)?;
+        self.fcnt_down = next;
+        Ok(sealed)
     }
 
     /// The next Stream that arrived whole.
@@ -136,6 +143,8 @@ impl NetworkServer {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::fragment::{self, PORT_FRAGMENT, PORT_STREAM};
     use transport::payload::patterned;
@@ -153,6 +162,7 @@ mod tests {
         Frame::new(mtype, DEV_ADDR, fcnt, port, payload)
             .expect("frame")
             .seal(&keys())
+            .expect("sealed")
     }
 
     #[test]
@@ -160,13 +170,12 @@ mod tests {
         let mut server = NetworkServer::new(DEV_ADDR);
         let long = patterned(300);
         let mut answers = Vec::new();
-        for (fcnt, (port, payload)) in fragment::payloads(&long).into_iter().enumerate() {
+        for (fcnt, (port, payload)) in (0..).zip(fragment::payloads(&long)) {
             let mtype = if fcnt == 1 {
                 MType::ConfirmedUp
             } else {
                 MType::UnconfirmedUp
             };
-            let fcnt = u32::try_from(fcnt).unwrap_or(0);
             let heard = server
                 .uplink(&uplink(mtype, fcnt, port, &payload), &keys())
                 .expect("uplink")
@@ -178,9 +187,11 @@ mod tests {
             (whole.port, whole.fcnt, whole.bytes),
             (PORT_FRAGMENT, 1, long)
         );
-        assert!(server.take().is_none());
-        assert_eq!(answers.len(), 1, "one answer for one confirmed frame");
-        let ack = Frame::open(&answers[0], &keys(), 0).expect("open");
+        assert_matches!(server.take(), None);
+        let [answer] = answers.as_slice() else {
+            panic!("one answer for one confirmed frame, not {}", answers.len());
+        };
+        let ack = Frame::open(answer, &keys(), 0).expect("open");
         assert!(ack.ack && ack.mtype == MType::UnconfirmedDown && ack.fcnt == 0);
         assert_eq!(
             (ack.port, ack.payload.len()),
@@ -198,7 +209,7 @@ mod tests {
     fn a_second_gateways_copy_is_taken_once_and_a_counter_must_advance() {
         let mut server = NetworkServer::new(DEV_ADDR);
         let first = uplink(MType::UnconfirmedUp, 5, 1, b"a");
-        assert!(server.uplink(&first, &keys()).expect("first").is_some());
+        assert_matches!(server.uplink(&first, &keys()), Ok(Some(_)), "first");
         assert_eq!(
             server.uplink(&first, &keys()).expect("again"),
             None,
@@ -210,25 +221,27 @@ mod tests {
         };
         let foreign = Frame::new(MType::UnconfirmedUp, DEV_ADDR, 6, 1, b"z")
             .expect("frame")
-            .seal(&elsewhere);
+            .seal(&elsewhere)
+            .expect("sealed");
         let heard = server
             .uplink(&foreign, &keys())
             .expect("not this session's");
         assert_eq!(heard, None, "another network's device at the same address");
         let replayed = uplink(MType::UnconfirmedUp, 5, 1, b"x");
-        assert!(server.uplink(&replayed, &keys()).is_err(), "replay");
+        assert_matches!(server.uplink(&replayed, &keys()), Err(_), "replay");
         let backwards = uplink(MType::UnconfirmedUp, 4, 1, b"a");
-        assert!(server.uplink(&backwards, &keys()).is_err(), "backwards");
+        assert_matches!(server.uplink(&backwards, &keys()), Err(_), "backwards");
         let port = uplink(MType::UnconfirmedUp, 6, 9, b"a");
-        assert!(server.uplink(&port, &keys()).is_err(), "port");
+        assert_matches!(server.uplink(&port, &keys()), Err(_), "port");
         let down = uplink(MType::UnconfirmedDown, 6, 1, b"a");
-        assert!(server.uplink(&down, &keys()).is_err(), "down");
+        assert_matches!(server.uplink(&down, &keys()), Err(_), "down");
         let flagless = uplink(MType::UnconfirmedUp, 6, 2, b"");
-        assert!(server.uplink(&flagless, &keys()).is_err(), "no flags");
+        assert_matches!(server.uplink(&flagless, &keys()), Err(_), "no flags");
         let stranger = Frame::new(MType::UnconfirmedUp, 7, 6, 1, b"a")
             .expect("frame")
-            .seal(&keys());
-        assert!(server.uplink(&stranger, &keys()).is_err(), "another device");
+            .seal(&keys())
+            .expect("sealed");
+        assert_matches!(server.uplink(&stranger, &keys()), Err(_), "another device");
         let next = uplink(MType::UnconfirmedUp, 6, 1, b"b");
         let heard = server
             .uplink(&next, &keys())
@@ -265,23 +278,20 @@ mod tests {
             ),
             (MType::ConfirmedDown, 3, &b"set 21"[..], 1)
         );
-        assert!(
-            server
-                .downlink(MType::UnconfirmedDown, 3, &[0; 223], &keys())
-                .is_err()
+        assert_matches!(
+            server.downlink(MType::UnconfirmedDown, 3, &[0; 223], &keys()),
+            Err(_)
         );
         let acknowledging = Frame::new(MType::UnconfirmedUp, DEV_ADDR, 0, 0, b"")
             .expect("frame")
             .acknowledging()
-            .seal(&keys());
+            .seal(&keys())
+            .expect("sealed");
         let heard = server
             .uplink(&acknowledging, &keys())
             .expect("ack")
             .expect("new");
         assert!(heard.ack, "the device acknowledged");
-        assert!(
-            server.take().is_none(),
-            "a bare acknowledgement is no Stream"
-        );
+        assert_matches!(server.take(), None, "a bare acknowledgement is no Stream");
     }
 }

@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// It reads bytes a Party sent: frames, datagrams and their JSON.
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 
 //! Streams that arrive over `LoRaWAN`, the long-range, low-power radio of
 //! the meter in the basement and the sensor in the field: a device talks up
@@ -206,7 +208,7 @@ impl LorawanTransport {
         let gateway = self
             .gateways
             .heard_by(self.dev_addr)
-            .map_or_else(|| "unheard".to_string(), |eui| datagram::shown(&eui));
+            .map_or_else(|| "unheard".to_string(), datagram::shown);
         format!(
             "lorawan://{gateway}/{:08x}?port={port}&fcnt={fcnt}",
             self.dev_addr
@@ -240,7 +242,8 @@ impl LorawanTransport {
         let until = Deadline::after(&self.clock, self.timeout);
         let mut keys = None;
         loop {
-            if let Some(whole) = self.session.locked().take() {
+            let whole = self.session.locked().take();
+            if let Some(whole) = whole {
                 let origin = self.origin(whole.port, whole.fcnt);
                 let acknowledgement = Acknowledgement::at_most_once(AT_MOST_ONCE_UP);
                 return Ok(Some(Arrived::whole(origin, whole.bytes, acknowledgement)));
@@ -272,11 +275,10 @@ impl LorawanTransport {
             self.gateways.expecting(self.dev_addr);
         }
         let until = Deadline::after(&self.clock, self.timeout);
-        let payloads = fragment::payloads(bytes);
-        let last = payloads.len() - 1;
+        let mut payloads = fragment::payloads(bytes).into_iter().peekable();
         let freq = f64::from(self.frequency) / 1_000_000.0;
-        for (index, (port, payload)) in payloads.into_iter().enumerate() {
-            let mtype = if self.confirmed && index == last {
+        while let Some((port, payload)) = payloads.next() {
+            let mtype = if self.confirmed && payloads.peek().is_none() {
                 MType::ConfirmedDown
             } else {
                 MType::UnconfirmedDown
@@ -351,6 +353,8 @@ impl Transport for LorawanTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use datagram::Datagram;
     use loopback::{LOOPBACK_GATEWAY, LOOPBACK_KEYS};
@@ -404,8 +408,8 @@ mod tests {
             "{}",
             arrived.origin_uri
         );
-        assert!(loopback.ceiling().is_none());
-        assert!(loopback.refuses(b"anything").is_none());
+        assert_matches!(loopback.ceiling(), None);
+        assert_matches!(loopback.refuses(b"anything"), None);
         assert_eq!(loopback.name(), "lorawan");
         assert!(loopback.directions().receives() && loopback.directions().sends());
         assert!(loopback.claims().is_none());

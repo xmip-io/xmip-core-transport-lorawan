@@ -70,11 +70,16 @@ impl Device {
         }
     }
 
-    fn next_fcnt_up(&self) -> u32 {
+    /// The counter the next frame up carries, spent; refused once it is at
+    /// its last value, for a counter used twice reuses its key stream.
+    fn next_fcnt_up(&self) -> Result<u32> {
         let mut fcnt = self.fcnt_up.locked();
         let next = *fcnt;
-        *fcnt += 1;
-        next
+        *fcnt = next
+            .checked_add(1)
+            .ok_or_else(|| protocol_error("a session's frame counter up at its last value"))?;
+        drop(fcnt);
+        Ok(next)
     }
 }
 
@@ -147,6 +152,7 @@ impl EndDevice {
             return Err(protocol_error("a frame down that is not for this device"));
         }
         *last = Some(frame.fcnt);
+        drop(last);
         Ok(Some(frame))
     }
 
@@ -163,12 +169,12 @@ impl EndDevice {
             MType::UnconfirmedUp
         };
         for (port, payload) in fragment::payloads(bytes) {
-            let fcnt = self.device.next_fcnt_up();
+            let fcnt = self.device.next_fcnt_up()?;
             let mut frame = Frame::new(mtype, self.device.dev_addr, fcnt, port, &payload)?;
             if self.device.ack_due.swap(false, Ordering::Relaxed) {
                 frame = frame.acknowledging();
             }
-            self.radio.transmit(&frame.seal(&self.device.keys))?;
+            self.radio.transmit(&frame.seal(&self.device.keys)?)?;
             if self.confirmed {
                 let down = self
                     .next_down()?
@@ -266,6 +272,8 @@ impl FarEnd for BehindGateway {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     /// A radio whose frames down are queued by the test and whose frames up
@@ -281,11 +289,11 @@ mod tests {
             "scripted".to_string()
         }
         fn transmit(&self, frame: &[u8]) -> Result<()> {
-            self.up.lock().expect("up").push(frame.to_vec());
+            self.up.locked().push(frame.to_vec());
             Ok(())
         }
         fn receive(&self, _timeout: Duration) -> Result<Option<Vec<u8>>> {
-            Ok(self.down.lock().expect("down").pop_front())
+            Ok(self.down.locked().pop_front())
         }
     }
 
@@ -303,14 +311,11 @@ mod tests {
         );
         let down = |fcnt, mtype| {
             let frame = Frame::new(mtype, 9, fcnt, 1, b"set 20").expect("frame");
-            radio
-                .down
-                .lock()
-                .expect("down")
-                .push_back(frame.seal(&KEYS));
+            let sealed = frame.seal(&KEYS).expect("sealed");
+            radio.down.locked().push_back(sealed);
         };
         let last_up_acknowledges = || {
-            let up = radio.up.lock().expect("up").pop().expect("a frame up");
+            let up = radio.up.locked().pop().expect("a frame up");
             Frame::open(&up, &KEYS, 0).expect("open").ack
         };
         // Failed: the next frame up carries no ACK, so it is sent again.
@@ -344,7 +349,7 @@ mod tests {
             !unconfirmed.defers(),
             "an unconfirmed frame down is at-most-once"
         );
-        assert!(device.receive_one().expect("quiet").is_none(), "empty");
+        assert_matches!(device.receive_one(), Ok(None), "empty");
     }
 
     #[test]
@@ -356,19 +361,14 @@ mod tests {
         );
         let long = vec![5; 500];
         let bare = Frame::new(MType::UnconfirmedDown, 9, 0, 0, b"").expect("bare");
-        radio
-            .down
-            .lock()
-            .expect("down")
-            .push_back(bare.acknowledging().seal(&KEYS));
-        for (fcnt, (port, payload)) in fragment::payloads(&long).into_iter().enumerate() {
-            let fcnt = u32::try_from(fcnt + 1).unwrap_or(0);
+        let sealed = bare.acknowledging().seal(&KEYS).expect("sealed");
+        radio.down.locked().push_back(sealed);
+        for (fcnt, (port, payload)) in (1..).zip(fragment::payloads(&long)) {
             let frame = Frame::new(MType::UnconfirmedDown, 9, fcnt, port, &payload).expect("frame");
             radio
                 .down
-                .lock()
-                .expect("down")
-                .push_back(frame.seal(&KEYS));
+                .locked()
+                .push_back(frame.seal(&KEYS).expect("sealed"));
         }
         let arrived = device.receive_one().expect("whole").expect("a Stream");
         assert_eq!(

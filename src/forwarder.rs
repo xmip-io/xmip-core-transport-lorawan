@@ -61,7 +61,7 @@ impl fmt::Debug for Forwarder {
         f.debug_struct("Forwarder")
             .field("server", &self.server)
             .field("named", &self.named)
-            .field("gateway", &datagram::shown(&self.gateway))
+            .field("gateway", &datagram::shown(self.gateway))
             .field("keepalive", &self.keepalive)
             .field("wait", &self.wait)
             .finish_non_exhaustive()
@@ -205,8 +205,9 @@ impl Line for Forwarder {
 
     /// The next `PULL_RESP`'s frame, asking again each keepalive.
     fn receive(&self, timeout: Duration) -> Result<Option<Vec<u8>>> {
-        if let Some(data) = self.held.locked().pop_front() {
-            return Ok(Some(data));
+        let held = self.held.locked().pop_front();
+        if held.is_some() {
+            return Ok(held);
         }
         let until = Deadline::after(&self.clock, timeout);
         loop {
