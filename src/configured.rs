@@ -88,26 +88,25 @@ mod tests {
     use transport::secured::Kept;
     use transport::{Shared, Transport};
     use xcore::SecretKind;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, Given, given};
 
-    fn given(more: &[(&str, Given)]) -> Vec<(String, Given)> {
-        let device = ("dev_addr".to_string(), Given::Integer(0x2601_1b2c));
-        let more = more
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.clone()));
-        std::iter::once(device).chain(more).collect()
+    /// A Location of the device `0x2601_1b2c`, with `more` beside it.
+    fn addressed(more: &[(String, Given)]) -> Vec<(String, Given)> {
+        let mut settings = vec![("dev_addr".to_string(), Given::Integer(0x2601_1b2c))];
+        settings.extend_from_slice(more);
+        settings
     }
 
     #[test]
     fn lorawan_declares_its_settings_and_reads_through_them() {
         let declared = LorawanTransport::SETTINGS;
-        assert!(declared.problems().is_empty(), "{:?}", declared.problems());
+        declared.assert_sound();
 
-        let sent = given(&[
-            ("confirmed", Given::Boolean(true)),
-            ("frequency", Given::Integer(868_100_000)),
-            ("data_rate", Given::Text("SF9BW125".to_string())),
-            ("timeout", Given::Text("3s".to_string())),
+        let sent = addressed(&[
+            ("confirmed".to_string(), Given::Boolean(true)),
+            ("frequency".to_string(), Given::Integer(868_100_000)),
+            given("data_rate", "SF9BW125"),
+            given("timeout", "3s"),
         ]);
         let device = LorawanTransport::open("lorawan://0.0.0.0", Applies::Send, &sent)
             .expect("a Send Location");
@@ -124,9 +123,12 @@ mod tests {
             "the port it names none"
         );
 
-        let received =
-            LorawanTransport::open("lorawan://127.0.0.1:1702", Applies::Receive, &given(&[]))
-                .expect("a Receive Location");
+        let received = LorawanTransport::open(
+            "lorawan://127.0.0.1:1702",
+            Applies::Receive,
+            &addressed(&[]),
+        )
+        .expect("a Receive Location");
         assert_eq!(received.gateways.bind(), "127.0.0.1:1702");
         assert_eq!(received.timeout, DEFAULT_TIMEOUT, "the default it declares");
         assert_eq!(received.data_rate, DEFAULT_DATA_RATE);
@@ -142,7 +144,7 @@ mod tests {
             panic!("a Receive Location sends nothing confirmed");
         };
         assert!(refused.message.contains("\"confirmed\""), "{refused}");
-        let wrong = given(&[("data_rate", Given::Text("SF6BW125".to_string()))]);
+        let wrong = addressed(&[given("data_rate", "SF6BW125")]);
         assert!(
             LorawanTransport::open("gateway", Applies::Send, &wrong).is_err(),
             "no SF6"
