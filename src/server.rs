@@ -98,7 +98,7 @@ impl NetworkServer {
                 self.dev_addr,
                 self.fcnt_down,
                 PORT_COMMANDS,
-                &[],
+                Vec::new(),
             )?;
             Some(self.sealed(&ack.acknowledging(), keys)?)
         } else {
@@ -107,8 +107,8 @@ impl NetworkServer {
         Ok(Some(Uplink { ack, answer }))
     }
 
-    /// `bytes` on `port` as a frame down of type `mtype`, sealed under
-    /// `keys` with the next counter down.
+    /// `bytes` on `port` as a frame down of type `mtype`, which keeps them,
+    /// sealed under `keys` with the next counter down.
     ///
     /// # Errors
     /// More than one frame carries, or the counter down at its last value.
@@ -116,7 +116,7 @@ impl NetworkServer {
         &mut self,
         mtype: MType,
         port: u8,
-        bytes: &[u8],
+        bytes: Vec<u8>,
         keys: &Keys,
     ) -> Result<Vec<u8>> {
         let frame = Frame::new(mtype, self.dev_addr, self.fcnt_down, port, bytes)?;
@@ -159,7 +159,7 @@ mod tests {
     }
 
     fn uplink(mtype: MType, fcnt: u32, port: u8, payload: &[u8]) -> Vec<u8> {
-        Frame::new(mtype, DEV_ADDR, fcnt, port, payload)
+        Frame::new(mtype, DEV_ADDR, fcnt, port, payload.to_vec())
             .expect("frame")
             .seal(&keys())
             .expect("sealed")
@@ -219,7 +219,7 @@ mod tests {
             nwk_s_key: [0x33; 16],
             ..keys()
         };
-        let foreign = Frame::new(MType::UnconfirmedUp, DEV_ADDR, 6, 1, b"z")
+        let foreign = Frame::new(MType::UnconfirmedUp, DEV_ADDR, 6, 1, b"z".to_vec())
             .expect("frame")
             .seal(&elsewhere)
             .expect("sealed");
@@ -237,7 +237,7 @@ mod tests {
         assert_matches!(server.uplink(&down, &keys()), Err(_), "down");
         let flagless = uplink(MType::UnconfirmedUp, 6, 2, b"");
         assert_matches!(server.uplink(&flagless, &keys()), Err(_), "no flags");
-        let stranger = Frame::new(MType::UnconfirmedUp, 7, 6, 1, b"a")
+        let stranger = Frame::new(MType::UnconfirmedUp, 7, 6, 1, b"a".to_vec())
             .expect("frame")
             .seal(&keys())
             .expect("sealed");
@@ -262,10 +262,10 @@ mod tests {
     fn a_downlink_is_sealed_for_the_device_with_its_own_counter() {
         let mut server = NetworkServer::new(DEV_ADDR);
         let first = server
-            .downlink(MType::UnconfirmedDown, 3, b"set 20", &keys())
+            .downlink(MType::UnconfirmedDown, 3, b"set 20".to_vec(), &keys())
             .expect("downlink");
         let second = server
-            .downlink(MType::ConfirmedDown, 3, b"set 21", &keys())
+            .downlink(MType::ConfirmedDown, 3, b"set 21".to_vec(), &keys())
             .expect("downlink");
         assert_eq!(Frame::open(&first, &keys(), 0).expect("open").fcnt, 0);
         let frame = Frame::open(&second, &keys(), 0).expect("open");
@@ -279,10 +279,10 @@ mod tests {
             (MType::ConfirmedDown, 3, &b"set 21"[..], 1)
         );
         assert_matches!(
-            server.downlink(MType::UnconfirmedDown, 3, &[0; 223], &keys()),
+            server.downlink(MType::UnconfirmedDown, 3, vec![0; 223], &keys()),
             Err(_)
         );
-        let acknowledging = Frame::new(MType::UnconfirmedUp, DEV_ADDR, 0, 0, b"")
+        let acknowledging = Frame::new(MType::UnconfirmedUp, DEV_ADDR, 0, 0, Vec::new())
             .expect("frame")
             .acknowledging()
             .seal(&keys())

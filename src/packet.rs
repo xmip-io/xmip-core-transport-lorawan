@@ -7,11 +7,17 @@
 //! one codec. A field this crate does not read — a `PUSH_DATA`'s `stat`, a
 //! packet's `time` — is left as it came.
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value, json};
 use transport::error::{Result, protocol_error};
 
 /// A packet's CRC checked and found good (`stat`).
 const CRC_GOOD: i64 = 1;
+/// The modulation of every packet this crate sends or stands in for.
+const LORA: &str = "LORA";
+/// The coding rate of every packet this crate sends or stands in for.
+const CODING_RATE: &str = "4/5";
 
 /// One packet a gateway heard.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,12 +27,13 @@ pub struct Rxpk {
     pub tmst: u32,
     /// The frequency it was heard on, in MHz.
     pub freq: f64,
-    /// Its modulation: `LORA` or `FSK`.
-    pub modu: String,
+    /// Its modulation: `LORA` or `FSK`, a word made into text only where a
+    /// gateway's JSON said it.
+    pub modu: Cow<'static, str>,
     /// Its data rate: `SF7BW125` for `LoRa`, bits a second for FSK.
     pub datr: Value,
     /// Its coding rate, `LoRa`'s alone: `4/5`.
-    pub codr: Option<String>,
+    pub codr: Option<Cow<'static, str>>,
     /// Whether its CRC was good: 1, bad -1, none 0.
     pub stat: i64,
     /// The PHY payload: a frame as the air carried it.
@@ -41,9 +48,9 @@ impl Rxpk {
         Self {
             tmst,
             freq,
-            modu: "LORA".to_string(),
+            modu: Cow::Borrowed(LORA),
             datr: Value::from(rate),
-            codr: Some("4/5".to_string()),
+            codr: Some(Cow::Borrowed(CODING_RATE)),
             stat: CRC_GOOD,
             data: data.to_vec(),
         }
@@ -67,9 +74,9 @@ impl Rxpk {
                 .and_then(|tmst| u32::try_from(tmst).ok())
                 .ok_or_else(|| wanting("tmst"))?,
             freq: number("freq").ok_or_else(|| wanting("freq"))?,
-            modu: text(value, "modu").ok_or_else(|| wanting("modu"))?,
+            modu: said(value, "modu").ok_or_else(|| wanting("modu"))?,
             datr: value.get("datr").cloned().ok_or_else(|| wanting("datr"))?,
-            codr: text(value, "codr"),
+            codr: said(value, "codr"),
             stat: value
                 .get("stat")
                 .and_then(Value::as_i64)
@@ -93,7 +100,7 @@ impl Rxpk {
             "data": codec::base64::encode(&self.data),
         });
         if let (Some(codr), Some(object)) = (&self.codr, packet.as_object_mut()) {
-            object.insert("codr".to_string(), Value::from(codr.as_str()));
+            object.insert("codr".to_string(), Value::from(&**codr));
         }
         packet
     }
@@ -130,9 +137,9 @@ pub struct Txpk {
     pub freq: f64,
     /// The power to send it at, in dBm.
     pub powe: i64,
-    pub modu: String,
+    pub modu: Cow<'static, str>,
     pub datr: Value,
-    pub codr: Option<String>,
+    pub codr: Option<Cow<'static, str>>,
     /// `LoRa`'s polarity inverted, as a device listens for a downlink.
     pub ipol: bool,
     /// The PHY payload: a frame as the air is to carry it.
@@ -145,15 +152,15 @@ impl Txpk {
     /// the device's first receive window, which EU868 opens on the channel
     /// and data rate the device sent on (`RX1DROffset` 0).
     #[must_use]
-    pub fn answering(heard: &Rxpk, delay: u32, powe: i64, data: Vec<u8>) -> Self {
+    pub fn answering(heard: Rxpk, delay: u32, powe: i64, data: Vec<u8>) -> Self {
         Self {
             imme: false,
             tmst: Some(heard.tmst.wrapping_add(delay)),
             freq: heard.freq,
             powe,
-            modu: heard.modu.clone(),
-            datr: heard.datr.clone(),
-            codr: heard.codr.clone(),
+            modu: heard.modu,
+            datr: heard.datr,
+            codr: heard.codr,
             ipol: true,
             data,
         }
@@ -168,9 +175,9 @@ impl Txpk {
             tmst: None,
             freq,
             powe,
-            modu: "LORA".to_string(),
+            modu: Cow::Borrowed(LORA),
             datr: Value::from(rate),
-            codr: Some("4/5".to_string()),
+            codr: Some(Cow::Borrowed(CODING_RATE)),
             ipol: true,
             data,
         }
@@ -187,10 +194,10 @@ impl Txpk {
         packet.insert("freq".into(), Value::from(self.freq));
         packet.insert("rfch".into(), Value::from(0));
         packet.insert("powe".into(), Value::from(self.powe));
-        packet.insert("modu".into(), Value::from(self.modu.as_str()));
+        packet.insert("modu".into(), Value::from(&*self.modu));
         packet.insert("datr".into(), self.datr.clone());
         if let Some(codr) = &self.codr {
-            packet.insert("codr".into(), Value::from(codr.as_str()));
+            packet.insert("codr".into(), Value::from(&**codr));
         }
         packet.insert("ipol".into(), Value::from(self.ipol));
         packet.insert("size".into(), Value::from(self.data.len()));
@@ -222,9 +229,9 @@ impl Txpk {
                 .and_then(Value::as_f64)
                 .ok_or_else(|| wanting("freq"))?,
             powe: packet.get("powe").and_then(Value::as_i64).unwrap_or(0),
-            modu: text(packet, "modu").ok_or_else(|| wanting("modu"))?,
+            modu: said(packet, "modu").ok_or_else(|| wanting("modu"))?,
             datr: packet.get("datr").cloned().ok_or_else(|| wanting("datr"))?,
-            codr: text(packet, "codr"),
+            codr: said(packet, "codr"),
             ipol: packet.get("ipol").and_then(Value::as_bool).unwrap_or(false),
             data: payload(packet)?,
         })
@@ -276,6 +283,11 @@ fn text(value: &Value, name: &str) -> Option<String> {
     value.get(name).and_then(Value::as_str).map(str::to_string)
 }
 
+/// The word a packet's field `name` says, as a gateway's JSON said it.
+fn said(value: &Value, name: &str) -> Option<Cow<'static, str>> {
+    text(value, name).map(Cow::Owned)
+}
+
 /// The PHY payload a packet carries in `data`, base 64 padded or not.
 fn payload(value: &Value) -> Result<Vec<u8>> {
     let data = value
@@ -307,7 +319,7 @@ mod tests {
         };
         assert_eq!((packet.tmst, packet.freq), (3_512_348_611, 866.349_812));
         assert_eq!(
-            (packet.modu.as_str(), packet.datr.as_str()),
+            (&*packet.modu, packet.datr.as_str()),
             ("LORA", Some("SF7BW125"))
         );
         assert_eq!(packet.codr.as_deref(), Some("4/6"));
@@ -324,7 +336,7 @@ mod tests {
         let packet = Rxpk::lora(4_294_000_000, 868.1, "SF9BW125", b"frame");
         let back = heard(&pushed(std::slice::from_ref(&packet))).expect("read");
         assert_eq!(back, std::slice::from_ref(&packet));
-        let answer = Txpk::answering(&packet, 1_000_000, 14, b"ack".to_vec());
+        let answer = Txpk::answering(packet, 1_000_000, 14, b"ack".to_vec());
         assert_eq!(
             answer.tmst,
             Some(4_294_000_000_u32.wrapping_add(1_000_000)),

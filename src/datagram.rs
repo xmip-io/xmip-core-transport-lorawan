@@ -20,6 +20,7 @@
 //! its gateways (`gateways.rs`), and the packet forwarder that stands in for
 //! a gateway where none is (`forwarder.rs`).
 
+use std::fmt;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
@@ -158,10 +159,28 @@ impl Datagram {
 }
 
 /// A gateway's identifier as a network server shows it: sixteen
-/// hexadecimal digits, most significant first.
+/// hexadecimal digits, most significant first, written where it is shown
+/// and made into no text before.
 #[must_use]
-pub fn shown(gateway: Eui) -> String {
-    codec::hex::encode(&gateway)
+pub const fn shown(gateway: Eui) -> Shown {
+    Shown(gateway)
+}
+
+/// A gateway's identifier, shown by [`shown`].
+#[derive(Clone, Copy)]
+pub struct Shown(Eui);
+
+impl fmt::Display for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", u64::from_be_bytes(self.0))
+    }
+}
+
+/// As it is shown: a log reads the identifier, not its bytes.
+impl fmt::Debug for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 /// `datagram` sent to `peer` from `socket`.
@@ -263,7 +282,8 @@ mod tests {
                 datagram
             );
         }
-        assert_eq!(shown(GATEWAY), "aa555a0000000000");
+        assert_eq!(shown(GATEWAY).to_string(), "aa555a0000000000");
+        assert_eq!(format!("{:?}", shown(GATEWAY)), "aa555a0000000000");
     }
 
     #[test]

@@ -46,11 +46,12 @@ impl Configured for LorawanTransport {
     /// count its frames together, and every Location at the address reads
     /// the gateways through one socket.
     fn shared_by(mut self, sharing: &Arc<dyn Sharing>) -> Self {
-        let bind = self.gateways.bind().to_string();
+        let bind = self.gateways.bind();
         let dev_addr = self.dev_addr;
-        self.gateways = sharing.one(&bind, || Gateways::new(&bind));
+        let gateways = sharing.one(bind, || Gateways::new(bind));
         let session = format!("{bind} {dev_addr:08x}");
         self.session = sharing.one(&session, || Mutex::new(NetworkServer::new(dev_addr)));
+        self.gateways = gateways;
         self
     }
 

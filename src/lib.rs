@@ -208,25 +208,22 @@ impl LorawanTransport {
     /// `lorawan://<gateway>/<device address>?port=<port>&fcnt=<counter>`,
     /// the gateway the one that heard the device last.
     fn origin(&self, port: u8, fcnt: u32) -> String {
-        let gateway = self
-            .gateways
-            .heard_by(self.dev_addr)
-            .map_or_else(|| "unheard".to_string(), datagram::shown);
-        format!(
-            "lorawan://{gateway}/{:08x}?port={port}&fcnt={fcnt}",
-            self.dev_addr
-        )
+        let dev_addr = self.dev_addr;
+        match self.gateways.heard_by(dev_addr).map(datagram::shown) {
+            Some(gateway) => format!("lorawan://{gateway}/{dev_addr:08x}?port={port}&fcnt={fcnt}"),
+            None => format!("lorawan://unheard/{dev_addr:08x}?port={port}&fcnt={fcnt}"),
+        }
     }
 
     /// One uplink taken into the device's session, a confirmed one answered
     /// in its first receive window through the gateway that heard it:
     /// whether it acknowledged the last confirmed frame down.
-    fn took(&self, uplink: &gateways::Uplink, keys: &Keys, until: &Deadline) -> Result<bool> {
+    fn took(&self, uplink: gateways::Uplink, keys: &Keys, until: &Deadline) -> Result<bool> {
         let Some(heard) = self.session.locked().uplink(&uplink.rxpk.data, keys)? else {
             return Ok(false);
         };
         if let Some(answer) = heard.answer {
-            let txpk = packet::Txpk::answering(&uplink.rxpk, RECEIVE_DELAY1, POWER, answer);
+            let txpk = packet::Txpk::answering(uplink.rxpk, RECEIVE_DELAY1, POWER, answer);
             self.gateways.transmit(Some(uplink.gateway), &txpk, until)?;
         }
         Ok(heard.ack)
@@ -258,7 +255,7 @@ impl LorawanTransport {
                 keys = Some(self.keys()?);
             }
             if let Some(keys) = &keys {
-                self.took(&uplink, keys, &until)?;
+                self.took(uplink, keys, &until)?;
             }
         }
     }
@@ -289,7 +286,7 @@ impl LorawanTransport {
             let sealed = self
                 .session
                 .locked()
-                .downlink(mtype, port, &payload, &keys)?;
+                .downlink(mtype, port, payload, &keys)?;
             let txpk = packet::Txpk::now(freq, &self.data_rate, POWER, sealed);
             let gateway = self.gateways.heard_by(self.dev_addr);
             self.gateways.transmit(gateway, &txpk, &until)?;
@@ -304,7 +301,7 @@ impl LorawanTransport {
     /// frame up carries meanwhile kept for a receive.
     fn acknowledged(&self, keys: &Keys, until: &Deadline) -> Result<()> {
         while let Some(uplink) = self.gateways.uplink(self.dev_addr, until)? {
-            if self.took(&uplink, keys, until)? {
+            if self.took(uplink, keys, until)? {
                 return Ok(());
             }
         }

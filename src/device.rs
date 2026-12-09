@@ -17,7 +17,7 @@
 //! no ACK: acceptance is at-most-once there ([`AT_MOST_ONCE`]).
 
 use std::collections::VecDeque;
-use std::fmt;
+use std::fmt::{self, NumBuffer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -170,7 +170,7 @@ impl EndDevice {
         };
         for (port, payload) in fragment::payloads(bytes) {
             let fcnt = self.device.next_fcnt_up()?;
-            let mut frame = Frame::new(mtype, self.device.dev_addr, fcnt, port, &payload)?;
+            let mut frame = Frame::new(mtype, self.device.dev_addr, fcnt, port, payload)?;
             if self.device.ack_due.swap(false, Ordering::Relaxed) {
                 frame = frame.acknowledging();
             }
@@ -210,7 +210,11 @@ impl EndDevice {
             let Some(bytes) = self.device.arriving.locked().arrived(port, frame.payload)? else {
                 continue;
             };
-            let origin = format!("{}?port={port}&fcnt={fcnt}", self.origin());
+            let mut origin = self.origin();
+            origin.push_str("?port=");
+            origin.push_str(port.format_into(&mut NumBuffer::new()));
+            origin.push_str("&fcnt=");
+            origin.push_str(fcnt.format_into(&mut NumBuffer::new()));
             let acknowledgement = if mtype == MType::ConfirmedDown {
                 let device = Arc::clone(&self.device);
                 Acknowledgement::deferred(move |verdict| {
@@ -310,7 +314,7 @@ mod tests {
             Arc::new(Device::new(9, KEYS)),
         );
         let down = |fcnt, mtype| {
-            let frame = Frame::new(mtype, 9, fcnt, 1, b"set 20").expect("frame");
+            let frame = Frame::new(mtype, 9, fcnt, 1, b"set 20".to_vec()).expect("frame");
             let sealed = frame.seal(&KEYS).expect("sealed");
             radio.down.locked().push_back(sealed);
         };
@@ -360,11 +364,11 @@ mod tests {
             Arc::new(Device::new(9, KEYS)),
         );
         let long = vec![5; 500];
-        let bare = Frame::new(MType::UnconfirmedDown, 9, 0, 0, b"").expect("bare");
+        let bare = Frame::new(MType::UnconfirmedDown, 9, 0, 0, Vec::new()).expect("bare");
         let sealed = bare.acknowledging().seal(&KEYS).expect("sealed");
         radio.down.locked().push_back(sealed);
         for (fcnt, (port, payload)) in (1..).zip(fragment::payloads(&long)) {
-            let frame = Frame::new(MType::UnconfirmedDown, 9, fcnt, port, &payload).expect("frame");
+            let frame = Frame::new(MType::UnconfirmedDown, 9, fcnt, port, payload).expect("frame");
             radio
                 .down
                 .locked()

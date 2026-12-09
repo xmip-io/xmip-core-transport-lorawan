@@ -29,6 +29,8 @@ const FOPTS_LEN: u8 = 0x0f;
 const HEAD: usize = 8;
 /// The MIC every frame ends with.
 const MIC: usize = 4;
+/// The longest frame this crate seals: its head, port, payload and MIC.
+const MAX_FRAME: usize = HEAD + 1 + MAX_FRM_PAYLOAD + MIC;
 
 /// The session keys a device and its network share.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -138,11 +140,12 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// A frame, refusing more `FRMPayload` than the data rate carries.
+    /// A frame keeping `payload`, refusing more `FRMPayload` than the data
+    /// rate carries.
     ///
     /// # Errors
     /// A payload over [`MAX_FRM_PAYLOAD`].
-    pub fn new(mtype: MType, dev_addr: u32, fcnt: u32, port: u8, payload: &[u8]) -> Result<Self> {
+    pub fn new(mtype: MType, dev_addr: u32, fcnt: u32, port: u8, payload: Vec<u8>) -> Result<Self> {
         if payload.len() > MAX_FRM_PAYLOAD {
             return Err(protocol_error("more FRMPayload than one frame carries"));
         }
@@ -152,7 +155,7 @@ impl Frame {
             ack: false,
             fcnt,
             port,
-            payload: payload.to_vec(),
+            payload,
         })
     }
 
@@ -190,9 +193,11 @@ impl Frame {
         block
     }
 
-    /// MHDR, FHDR and `FPort`: what the MIC covers before the payload.
+    /// MHDR, FHDR and `FPort`: what the MIC covers before the payload, in
+    /// a buffer the sealed frame fits.
     fn head(&self) -> Vec<u8> {
-        let mut out = vec![self.mtype.bits() << 5];
+        let mut out = Vec::with_capacity(MAX_FRAME);
+        out.push(self.mtype.bits() << 5);
         out.extend_from_slice(&self.dev_addr.to_le_bytes());
         out.push(if self.ack { ACK } else { 0 });
         // The low sixteen bits of the counter, least significant first.
@@ -208,9 +213,7 @@ impl Frame {
     /// `None` where `body` is longer than that byte holds.
     fn covered(&self, body: &[u8]) -> Option<Vec<u8>> {
         let length = u8::try_from(body.len()).ok()?;
-        let mut covered = self.block(0x49, length).to_vec();
-        covered.extend_from_slice(body);
-        Some(covered)
+        Some([&self.block(0x49, length)[..], body].concat())
     }
 
     /// The frame as the air carries it: payload encrypted, MIC appended.
@@ -314,8 +317,14 @@ mod tests {
 
     #[test]
     fn a_sealed_frame_opens_under_the_same_keys_and_counter() {
-        let frame =
-            Frame::new(MType::ConfirmedUp, 0x2601_1b2c, 0x0001_0007, 1, b"21.5 C").expect("frame");
+        let frame = Frame::new(
+            MType::ConfirmedUp,
+            0x2601_1b2c,
+            0x0001_0007,
+            1,
+            b"21.5 C".to_vec(),
+        )
+        .expect("frame");
         let bytes = frame.seal(&keys()).expect("sealed");
         assert_eq!(bytes[0], 0x80, "confirmed up");
         assert_eq!(
@@ -346,7 +355,7 @@ mod tests {
 
     #[test]
     fn what_is_not_a_frame_is_refused() {
-        let frame = Frame::new(MType::UnconfirmedDown, 1, 0, 1, b"").expect("frame");
+        let frame = Frame::new(MType::UnconfirmedDown, 1, 0, 1, Vec::new()).expect("frame");
         let bytes = frame.acknowledging().seal(&keys()).expect("sealed");
         assert_eq!(bytes[5], ACK);
         assert!(Frame::open(&bytes, &keys(), 0).expect("open").ack);
@@ -360,8 +369,14 @@ mod tests {
         join[0] = 0x00;
         assert_matches!(Frame::open(&join, &keys(), 0), Err(_), "a join request");
         assert_eq!(dev_addr_of(&join), None, "no data frame");
-        assert_matches!(Frame::new(MType::UnconfirmedUp, 1, 0, 1, &[0; 223]), Err(_));
-        assert_matches!(Frame::new(MType::UnconfirmedUp, 1, 0, 1, &[0; 222]), Ok(_));
+        assert_matches!(
+            Frame::new(MType::UnconfirmedUp, 1, 0, 1, vec![0; 223]),
+            Err(_)
+        );
+        assert_matches!(
+            Frame::new(MType::UnconfirmedUp, 1, 0, 1, vec![0; 222]),
+            Ok(_)
+        );
         let long = Frame::open(&[0x40; 260], &keys(), 0).expect_err("too long");
         assert!(long.message.contains("longer"), "{long}");
     }
@@ -376,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_bare_acknowledgement_carries_no_port_and_options_are_skipped() {
-        let bare = Frame::new(MType::UnconfirmedUp, 9, 3, 0, b"")
+        let bare = Frame::new(MType::UnconfirmedUp, 9, 3, 0, Vec::new())
             .expect("frame")
             .acknowledging();
         let bytes = bare.seal(&keys()).expect("sealed");
@@ -386,7 +401,7 @@ mod tests {
         // A device's frame with two bytes of options, a LinkCheckReq and a
         // DeviceTimeReq, and three of payload on port 5, sealed as a device
         // seals it: the options are covered by the MIC and skipped.
-        let sent = Frame::new(MType::UnconfirmedUp, 9, 4, 5, b"abc").expect("frame");
+        let sent = Frame::new(MType::UnconfirmedUp, 9, 4, 5, b"abc".to_vec()).expect("frame");
         let mut body = sent.head();
         body[5] |= 2;
         let port = body.split_off(HEAD);
@@ -403,7 +418,7 @@ mod tests {
 
     #[test]
     fn port_zero_is_under_the_network_key() {
-        let commands = Frame::new(MType::UnconfirmedDown, 9, 0, 0, &[0x02]).expect("frame");
+        let commands = Frame::new(MType::UnconfirmedDown, 9, 0, 0, vec![0x02]).expect("frame");
         let bytes = commands.seal(&keys()).expect("sealed");
         let under_app =
             aes::counter(&keys().app_s_key, &commands.block(0x01, 0), &[0x02]).expect("sealed");
