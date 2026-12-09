@@ -35,7 +35,8 @@
 //!
 //! The far end is a device behind a gateway (`device.rs`), the gateway a
 //! packet forwarder of this crate's own (`forwarder.rs`), which needs no
-//! radio: the loopback stands both ends on this machine, over UDP.
+//! radio: the loopback stands both ends on this machine, over UDP
+//! (`loopback.rs`).
 //!
 //! **Built with its `declaration` feature alone** the crate is `declaration`.
 //! It is the same wherever it is built. The wait a Location takes unless it
@@ -63,12 +64,14 @@ pub mod frame;
 #[cfg(feature = "default")]
 pub mod gateways;
 #[cfg(feature = "default")]
-pub mod packet;
+mod loopback;
 #[cfg(feature = "default")]
-mod radio;
+pub mod packet;
 #[cfg(feature = "default")]
 pub mod server;
 
+#[cfg(feature = "default")]
+use std::fmt;
 #[cfg(feature = "default")]
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "default")]
@@ -89,17 +92,11 @@ pub use frame::{Frame, Keys, MType};
 #[cfg(feature = "default")]
 pub use gateways::Gateways;
 #[cfg(feature = "default")]
-pub use radio::Radio;
-#[cfg(feature = "default")]
 pub use server::NetworkServer;
 #[cfg(feature = "default")]
-use transport::error::{Result, TransportError, protocol_error};
+use transport::error::{Result, TransportError};
 #[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
-#[cfg(feature = "default")]
-use transport::{Acknowledgement, ArrivalIdentity, Arrived, Configured, Directions};
-#[cfg(feature = "default")]
-use transport::{Presenting, Transport};
+use transport::{Acknowledgement, Arrived, Directions, Presenting, Transport};
 
 /// Why a frame up cannot be acknowledged after the receive cycle.
 #[cfg(feature = "default")]
@@ -117,22 +114,6 @@ const RECEIVE_DELAY1: u32 = 1_000_000;
 /// every one of its channels.
 #[cfg(feature = "default")]
 const POWER: i64 = 14;
-
-/// The device a loopback is the network server of.
-#[cfg(feature = "default")]
-const LOOPBACK_DEVICE: u32 = 0x2601_1b2c;
-
-/// The session keys of a loopback's device.
-#[cfg(feature = "default")]
-const LOOPBACK_KEYS: Keys = Keys {
-    nwk_s_key: [0x2b; 16],
-    app_s_key: [0x7e; 16],
-};
-
-/// The gateway a loopback's far end is behind: the identifier Semtech's
-/// packet forwarder ships with, `AA555A0000000000`.
-#[cfg(feature = "default")]
-const LOOPBACK_GATEWAY: datagram::Eui = [0xaa, 0x55, 0x5a, 0, 0, 0, 0, 0];
 
 /// The network server's side of one device, behind the gateways pointed at
 /// one address of the node.
@@ -158,6 +139,22 @@ pub struct LorawanTransport {
     clock: Arc<dyn xcore::Clock>,
 }
 
+/// The session keys not shown: neither those it was built with nor the
+/// secret its Location names.
+#[cfg(feature = "default")]
+impl fmt::Debug for LorawanTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LorawanTransport")
+            .field("gateways", &self.gateways.bind())
+            .field("dev_addr", &format_args!("{:08x}", self.dev_addr))
+            .field("confirmed", &self.confirmed)
+            .field("frequency", &self.frequency)
+            .field("data_rate", &self.data_rate)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "default")]
 impl LorawanTransport {
     /// The network server's side of `dev_addr`, behind the gateways pointed
@@ -174,7 +171,7 @@ impl LorawanTransport {
             kept: String::new(),
             presenting: None,
             confirmed: false,
-            frequency: u32::try_from(DEFAULT_FREQUENCY).unwrap_or(u32::MAX),
+            frequency: DEFAULT_FREQUENCY,
             data_rate: DEFAULT_DATA_RATE.to_string(),
             timeout: DEFAULT_TIMEOUT,
             clock: Arc::new(xcore::SystemClock),
@@ -352,64 +349,21 @@ impl Transport for LorawanTransport {
     }
 }
 
-#[cfg(feature = "default")]
-impl LorawanTransport {
-    /// Both ends on this machine: the network server on an ephemeral port
-    /// of loopback with a device's session and its keys, and the loopback
-    /// timeout on every wait.
-    #[must_use]
-    pub fn loopback() -> Self {
-        Self::listening_at("127.0.0.1:0", LOOPBACK_DEVICE)
-            .keyed(LOOPBACK_KEYS)
-            .timing_out_after(LOOPBACK_TIMEOUT)
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for LorawanTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Unnamed(
-            "a frame names its device by its address alone, which its MIC under the session \
-             key vouches for",
-        )
-    }
-
-    /// The device, behind a gateway pointed at this transport's socket,
-    /// which it binds.
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        self.gateways.expecting(self.dev_addr);
-        let address = self
-            .gateways
-            .listening()?
-            .ok_or_else(|| protocol_error("the gateways' socket is bound nowhere"))?
-            .to_string();
-        let gateway = Forwarder::pointed_at(&address, LOOPBACK_GATEWAY, self.timeout)?;
-        let device = Arc::new(Device::new(self.dev_addr, self.keys()?));
-        let device = EndDevice::new(Arc::new(gateway), device).waiting(self.timeout);
-        Ok(Box::new(BehindGateway::new(address, device)))
-    }
-
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        self.send(address, payload)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use datagram::Datagram;
+    use loopback::{LOOPBACK_GATEWAY, LOOPBACK_KEYS};
     use std::net::UdpSocket;
-    use transport::payload::edge_payloads;
+    use transport::Configured;
+    use transport::error::protocol_error;
+    use transport::loopback::{LOOPBACK_TIMEOUT, Loopback};
+    use transport::payload::{edge_payloads, patterned};
 
     /// The shapes a protocol breaks on, as the System Tests list them.
     fn payloads() -> Vec<(&'static str, Vec<u8>)> {
         let mut payloads = edge_payloads();
-        payloads.extend([(
-            "sixty-four kibibytes plus one",
-            (0..65_537u32)
-                .map(|n| u8::try_from(n * 31 % 256).unwrap_or(0))
-                .collect(),
-        )]);
+        payloads.extend([("sixty-four kibibytes plus one", patterned(65_537))]);
         payloads
     }
 

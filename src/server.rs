@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use transport::error::{Result, protocol_error};
 
 use crate::fragment::{PORT_COMMANDS, Reassembly};
-use crate::frame::{Frame, Keys, MType};
+use crate::frame::{Frame, Keys, MType, fcnt_high_after};
 
 /// One device as its network server knows it.
 #[derive(Debug)]
@@ -66,13 +66,13 @@ impl NetworkServer {
     ///
     /// # Errors
     /// A frame from another device, going the wrong way, with a counter
-    /// that does not advance, or on a port this crate does not carry.
+    /// that does not advance, or on a port this crate does not carry; any
+    /// frame once the session's counter is at its last value.
     pub fn uplink(&mut self, bytes: &[u8], keys: &Keys) -> Result<Option<Uplink>> {
         if bytes == self.last_up.as_slice() {
             return Ok(None);
         }
-        let expected = self.fcnt_up.map_or(0, |last| last + 1);
-        let high = u16::try_from(expected >> 16).unwrap_or(0);
+        let high = fcnt_high_after(self.fcnt_up)?;
         let Ok(frame) = Frame::open(bytes, keys, high) else {
             return Ok(None);
         };
@@ -138,6 +138,7 @@ impl NetworkServer {
 mod tests {
     use super::*;
     use crate::fragment::{self, PORT_FRAGMENT, PORT_STREAM};
+    use transport::payload::patterned;
 
     const DEV_ADDR: u32 = 0x2601_1b2c;
 
@@ -157,9 +158,7 @@ mod tests {
     #[test]
     fn fragments_come_back_together_and_a_confirmed_uplink_is_answered() {
         let mut server = NetworkServer::new(DEV_ADDR);
-        let long: Vec<u8> = (0..300u32)
-            .map(|n| u8::try_from(n % 256).unwrap_or(0))
-            .collect();
+        let long = patterned(300);
         let mut answers = Vec::new();
         for (fcnt, (port, payload)) in fragment::payloads(&long).into_iter().enumerate() {
             let mtype = if fcnt == 1 {

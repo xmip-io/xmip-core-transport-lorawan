@@ -97,9 +97,7 @@ mod tests {
         let short = payloads(&[7; 222]);
         assert_eq!(short, vec![(PORT_STREAM, vec![7; 222])]);
         assert_eq!(payloads(&[]), vec![(PORT_STREAM, Vec::new())]);
-        let long: Vec<u8> = (0..500u32)
-            .map(|n| u8::try_from(n % 256).unwrap_or(0))
-            .collect();
+        let long = transport::payload::patterned(500);
         let fragments = payloads(&long);
         assert_eq!(fragments.len(), 3);
         assert_eq!(fragments[0].0, PORT_FRAGMENT);

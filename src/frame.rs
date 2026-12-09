@@ -9,6 +9,8 @@
 //! port 0, MAC commands too, is under the network session key, as the
 //! specification has it (`LoRaWAN` L2 1.0.4, section 4.3).
 
+use std::fmt;
+
 use transport::error::{Result, TransportError, protocol_error};
 
 use crate::aes::{self, BLOCK};
@@ -29,10 +31,17 @@ const HEAD: usize = 8;
 const MIC: usize = 4;
 
 /// The session keys a device and its network share.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Keys {
     pub nwk_s_key: [u8; BLOCK],
     pub app_s_key: [u8; BLOCK],
+}
+
+/// Neither key shown: they are the secret its Location names.
+impl fmt::Debug for Keys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Keys").finish_non_exhaustive()
+    }
 }
 
 impl Keys {
@@ -181,24 +190,29 @@ impl Frame {
         let mut out = vec![self.mtype.bits() << 5];
         out.extend_from_slice(&self.dev_addr.to_le_bytes());
         out.push(if self.ack { ACK } else { 0 });
-        out.extend_from_slice(&u16::try_from(self.fcnt & 0xffff).unwrap_or(0).to_le_bytes());
+        // The low sixteen bits of the counter, least significant first.
+        out.extend_from_slice(&self.fcnt.to_le_bytes()[..2]);
         if !self.bare() {
             out.push(self.port);
         }
         out
     }
 
-    /// What the MIC is the CMAC of: its block, then `body`, what precedes
-    /// the MIC on the air.
-    fn covered(&self, body: &[u8]) -> Vec<u8> {
-        let mut covered = self
-            .block(0x49, u8::try_from(body.len()).unwrap_or(u8::MAX))
-            .to_vec();
+    /// What the MIC is the CMAC of: its block, whose last byte is the
+    /// length of `body`, then `body`, what precedes the MIC on the air.
+    /// `None` where `body` is longer than that byte holds.
+    fn covered(&self, body: &[u8]) -> Option<Vec<u8>> {
+        let length = u8::try_from(body.len()).ok()?;
+        let mut covered = self.block(0x49, length).to_vec();
         covered.extend_from_slice(body);
-        covered
+        Some(covered)
     }
 
     /// The frame as the air carries it: payload encrypted, MIC appended.
+    ///
+    /// # Panics
+    /// Where its payload is over [`MAX_FRM_PAYLOAD`], which [`Frame::new`]
+    /// refuses: a frame built around it.
     #[must_use]
     pub fn seal(&self, keys: &Keys) -> Vec<u8> {
         let mut out = self.head();
@@ -207,18 +221,21 @@ impl Frame {
             &self.block(0x01, 0),
             &self.payload,
         ));
-        let covered = self.covered(&out);
+        let covered = self
+            .covered(&out)
+            .expect("a frame should carry at most MAX_FRM_PAYLOAD, as Frame::new holds it");
         out.extend_from_slice(&aes::cmac(&keys.nwk_s_key, &covered)[..MIC]);
         out
     }
 
     /// The frame `bytes` carry, MIC checked and payload decrypted, given the
-    /// high sixteen bits of the counter the air does not carry; its options
-    /// skipped.
+    /// high sixteen bits of the counter the air does not carry
+    /// ([`fcnt_high_after`]); its options skipped.
     ///
     /// # Errors
-    /// A frame cut off, a message type this crate does not carry, or a MIC
-    /// that does not check — a frame under another key, or tampered with.
+    /// A frame cut off or longer than `LoRaWAN` carries, a message type this
+    /// crate does not carry, or a MIC that does not check — a frame under
+    /// another key, or tampered with.
     pub fn open(bytes: &[u8], keys: &Keys, fcnt_high: u16) -> Result<Self> {
         if bytes.len() < HEAD + MIC {
             return Err(protocol_error("a frame cut off before its MIC"));
@@ -239,7 +256,10 @@ impl Frame {
             port: body.get(options).copied().unwrap_or(0),
             payload: Vec::new(),
         };
-        if !aes::verifies(&keys.nwk_s_key, &frame.covered(body), mic) {
+        let covered = frame
+            .covered(body)
+            .ok_or_else(|| protocol_error("a frame longer than LoRaWAN carries"))?;
+        if !aes::verifies(&keys.nwk_s_key, &covered, mic) {
             return Err(protocol_error("a MIC that does not check"));
         }
         if let Some(sealed) = body.get(options + 1..) {
@@ -247,6 +267,22 @@ impl Frame {
         }
         Ok(frame)
     }
+}
+
+/// The high sixteen bits of the counter of the frame after the one counted
+/// `last`, or of the first where `None`: what [`Frame::open`] is handed,
+/// the air carrying the low sixteen alone.
+///
+/// # Errors
+/// Where `last` is the last counter a session holds: its frames end there,
+/// and the device's session is activated again.
+pub fn fcnt_high_after(last: Option<u32>) -> Result<u16> {
+    let next = last.map_or(Ok(0), |last| {
+        last.checked_add(1)
+            .ok_or_else(|| protocol_error("a session's frame counter at its last value"))
+    })?;
+    let [high, low, ..] = next.to_be_bytes();
+    Ok(u16::from_be_bytes([high, low]))
 }
 
 /// The device a data frame names, read before it is opened: how a network
@@ -318,6 +354,16 @@ mod tests {
         assert_eq!(dev_addr_of(&join), None, "no data frame");
         assert!(Frame::new(MType::UnconfirmedUp, 1, 0, 1, &[0; 223]).is_err());
         assert!(Frame::new(MType::UnconfirmedUp, 1, 0, 1, &[0; 222]).is_ok());
+        let long = Frame::open(&[0x40; 260], &keys(), 0).expect_err("too long");
+        assert!(long.message.contains("longer"), "{long}");
+    }
+
+    #[test]
+    fn the_counters_high_bits_follow_the_last_and_end_with_the_session() {
+        assert_eq!(fcnt_high_after(None).expect("the first"), 0);
+        assert_eq!(fcnt_high_after(Some(0xffff)).expect("carried"), 1);
+        assert_eq!(fcnt_high_after(Some(0x0002_0007)).expect("the same"), 2);
+        assert!(fcnt_high_after(Some(u32::MAX)).is_err(), "the last counter");
     }
 
     #[test]
@@ -343,7 +389,7 @@ mod tests {
             &sent.block(0x01, 0),
             b"abc",
         ));
-        let covered = sent.covered(&body);
+        let covered = sent.covered(&body).expect("covered");
         body.extend_from_slice(&aes::cmac(&keys().nwk_s_key, &covered)[..MIC]);
         let opened = Frame::open(&body, &keys(), 0).expect("options skipped");
         assert_eq!((opened.port, opened.payload.as_slice()), (5, &b"abc"[..]));

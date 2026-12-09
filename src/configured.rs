@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use transport::error::Result;
+use transport::error::{Result, protocol_error};
 use transport::{Configured, Presenting, Sharing};
 use xcore::settings::{Read, Settings};
 
@@ -24,13 +24,15 @@ impl Configured for LorawanTransport {
     /// gateways pointed at `address`; nothing bound.
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         // The declaration holds each within 32 bits.
-        let dev_addr = u32::try_from(settings.integer("dev_addr")).unwrap_or(0);
+        let dev_addr = u32::try_from(settings.integer("dev_addr"))
+            .map_err(|_| protocol_error("a device address outside 32 bits"))?;
         let mut transport = Self::listening_at(address, dev_addr);
         if settings.optional_boolean("confirmed") == Some(true) {
             transport = transport.confirmed();
         }
         if let Some(hertz) = settings.optional_integer("frequency") {
-            transport.frequency = u32::try_from(hertz).unwrap_or(u32::MAX);
+            transport.frequency = u32::try_from(hertz)
+                .map_err(|_| protocol_error("a frequency outside 32 bits of hertz"))?;
         }
         if let Some(rate) = settings.optional_text("data_rate") {
             transport.data_rate = rate.to_string();

@@ -43,13 +43,18 @@ pub fn verifies(key: &[u8; BLOCK], message: &[u8], mic: &[u8]) -> bool {
 /// `bytes` under the key stream of counter blocks `first` onward, each
 /// block `first` with its last byte counting from one: `LoRaWAN`'s `FRMPayload`
 /// encryption, which is its own inverse.
+///
+/// # Panics
+/// Where `bytes` is over 255 blocks, more than the counting byte holds: a
+/// frame carries at most 255 bytes.
 #[must_use]
 pub fn counter(key: &[u8; BLOCK], first: &[u8; BLOCK], bytes: &[u8]) -> Vec<u8> {
     let cipher = Aes128::new(&Array::from(*key));
     let mut out = Vec::with_capacity(bytes.len());
     for (index, chunk) in bytes.chunks(BLOCK).enumerate() {
         let mut block = Array::from(*first);
-        block[BLOCK - 1] = u8::try_from(index + 1).unwrap_or(u8::MAX);
+        block[BLOCK - 1] = u8::try_from(index + 1)
+            .expect("bytes should be at most 255 blocks, as a frame's at most 255 bytes are");
         cipher.encrypt_block(&mut block);
         out.extend(chunk.iter().zip(block.iter()).map(|(b, s)| b ^ s));
     }
