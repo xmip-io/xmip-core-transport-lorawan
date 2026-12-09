@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 // It reads bytes a Party sent: frames, datagrams and their JSON.
-#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that arrive over `LoRaWAN`, the long-range, low-power radio of
 //! the meter in the basement and the sensor in the field: a device talks up

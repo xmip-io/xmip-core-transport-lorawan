@@ -210,10 +210,6 @@ pub fn received(socket: &UdpSocket, until: &Deadline) -> Result<Option<(Vec<u8>,
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test reads the bytes it wrote, where a wrong index fails the test"
-)]
 mod tests {
     use std::assert_matches;
 

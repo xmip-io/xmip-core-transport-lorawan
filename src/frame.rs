@@ -300,10 +300,6 @@ pub fn dev_addr_of(bytes: &[u8]) -> Option<u32> {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::indexing_slicing,
-    reason = "a test reads the bytes it sealed, where a wrong index fails the test"
-)]
 mod tests {
     use std::assert_matches;
 
