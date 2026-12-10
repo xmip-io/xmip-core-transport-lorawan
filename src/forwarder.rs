@@ -1,6 +1,6 @@
 //! A gateway's packet forwarder, as Semtech's speaks to its network server
 //! over UDP (`datagram.rs`): the air a device hears where no concentrator
-//! is, a [`Radio`]. What the device sends up goes in a `PUSH_DATA`, which
+//! is, a [`Line`]. What the device sends up goes in a `PUSH_DATA`, which
 //! the server answers `PUSH_ACK`; a `PULL_DATA` as it starts and again each
 //! keepalive keeps the way down open, answered `PULL_ACK`; and what the
 //! server sends down comes in a `PULL_RESP`, answered `TX_ACK`. A frame is
@@ -8,12 +8,14 @@
 //! whatever moment its `tmst` names: there is no air to wait for.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use transport::error::{Result, TransportError, classify, protocol_error};
+use transport::line::Line;
 use xcore::clock::between;
 use xcore::lock::Locked;
 use xcore::{Clock, SystemClock};
@@ -21,7 +23,6 @@ use xcore::{Clock, SystemClock};
 use crate::datagram::{self, Datagram, Eui};
 use crate::deadline::Deadline;
 use crate::packet::{self, Rxpk, Txpk};
-use crate::radio::Radio;
 
 /// How often a packet forwarder asks for downlinks unless told otherwise:
 /// Semtech's `keepalive_interval`, ten seconds as it ships.
@@ -52,6 +53,19 @@ pub struct Forwarder {
     /// Downlinks that came while a `PUSH_ACK` was waited on, for the next
     /// receive.
     held: Mutex<VecDeque<Vec<u8>>>,
+}
+
+/// The gateway and its server; its clock, socket and counters not.
+impl fmt::Debug for Forwarder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Forwarder")
+            .field("server", &self.server)
+            .field("named", &self.named)
+            .field("gateway", &datagram::shown(self.gateway))
+            .field("keepalive", &self.keepalive)
+            .field("wait", &self.wait)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Forwarder {
@@ -109,10 +123,12 @@ impl Forwarder {
 
     /// The concentrator's clock: microseconds since it started, as the
     /// protocol's 32 bits hold them, wrapping.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the concentrator's clock wraps at 32 bits, as the protocol's tmst does"
+    )]
     fn tmst(&self) -> u32 {
-        let since = between(self.started, self.clock.monotonic_nanos());
-        let micros = since.as_micros() % (u128::from(u32::MAX) + 1);
-        u32::try_from(micros).unwrap_or(0)
+        between(self.started, self.clock.monotonic_nanos()).as_micros() as u32
     }
 
     fn send(&self, datagram: &Datagram) -> Result<()> {
@@ -155,10 +171,10 @@ impl Forwarder {
     }
 }
 
-impl Radio for Forwarder {
+impl Line for Forwarder {
     /// The network server it points at.
-    fn name(&self) -> &str {
-        &self.named
+    fn name(&self) -> String {
+        self.named.clone()
     }
 
     /// The frame in a `PUSH_DATA`, sent once its `PUSH_ACK` comes.
@@ -189,8 +205,9 @@ impl Radio for Forwarder {
 
     /// The next `PULL_RESP`'s frame, asking again each keepalive.
     fn receive(&self, timeout: Duration) -> Result<Option<Vec<u8>>> {
-        if let Some(data) = self.held.locked().pop_front() {
-            return Ok(Some(data));
+        let held = self.held.locked().pop_front();
+        if held.is_some() {
+            return Ok(held);
         }
         let until = Deadline::after(&self.clock, timeout);
         loop {

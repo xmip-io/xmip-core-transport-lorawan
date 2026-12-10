@@ -23,7 +23,7 @@ pub const PORT: u16 = 1700;
 /// The frequency a downlink is sent on unless a Location says, in hertz:
 /// EU868's second receive window, 869.525 MHz, where a Class C device
 /// listens between its uplinks (`LoRaWAN` Regional Parameters, EU863-870).
-pub const DEFAULT_FREQUENCY: i64 = 869_525_000;
+pub const DEFAULT_FREQUENCY: u32 = 869_525_000;
 
 /// The data rate a downlink is sent at unless a Location says: EU868's
 /// second receive window's, DR0, spreading factor 12 over 125 kHz.
@@ -83,7 +83,7 @@ pub const SETTINGS: &Settings = &Settings {
                 minimum: 1,
                 maximum: u32::MAX as i64,
             },
-            presence: Presence::Default(Fixed::Integer(DEFAULT_FREQUENCY)),
+            presence: Presence::Default(Fixed::Integer(DEFAULT_FREQUENCY as i64)),
             meaning: "The frequency in hertz a downlink is sent on, where the device listens.",
             applies: Applies::Send,
         },

@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use transport::error::{Result, protocol_error};
 
 use crate::fragment::{PORT_COMMANDS, Reassembly};
-use crate::frame::{Frame, Keys, MType};
+use crate::frame::{Frame, Keys, MType, fcnt_high_after};
 
 /// One device as its network server knows it.
 #[derive(Debug)]
@@ -66,13 +66,13 @@ impl NetworkServer {
     ///
     /// # Errors
     /// A frame from another device, going the wrong way, with a counter
-    /// that does not advance, or on a port this crate does not carry.
+    /// that does not advance, or on a port this crate does not carry; any
+    /// frame once the session's counter is at its last value.
     pub fn uplink(&mut self, bytes: &[u8], keys: &Keys) -> Result<Option<Uplink>> {
         if bytes == self.last_up.as_slice() {
             return Ok(None);
         }
-        let expected = self.fcnt_up.map_or(0, |last| last + 1);
-        let high = u16::try_from(expected >> 16).unwrap_or(0);
+        let high = fcnt_high_after(self.fcnt_up)?;
         let Ok(frame) = Frame::open(bytes, keys, high) else {
             return Ok(None);
         };
@@ -90,42 +90,49 @@ impl NetworkServer {
             self.complete.push_back(Whole { port, fcnt, bytes });
         }
         self.fcnt_up = Some(fcnt);
-        self.last_up = bytes.to_vec();
+        self.last_up.clear();
+        self.last_up.extend_from_slice(bytes);
         let answer = if frame.mtype.is_confirmed() {
             let ack = Frame::new(
                 MType::UnconfirmedDown,
                 self.dev_addr,
                 self.fcnt_down,
                 PORT_COMMANDS,
-                &[],
+                Vec::new(),
             )?;
-            Some(self.sealed(&ack.acknowledging(), keys))
+            Some(self.sealed(&ack.acknowledging(), keys)?)
         } else {
             None
         };
         Ok(Some(Uplink { ack, answer }))
     }
 
-    /// `bytes` on `port` as a frame down of type `mtype`, sealed under
-    /// `keys` with the next counter down.
+    /// `bytes` on `port` as a frame down of type `mtype`, which keeps them,
+    /// sealed under `keys` with the next counter down.
     ///
     /// # Errors
-    /// More than one frame carries.
+    /// More than one frame carries, or the counter down at its last value.
     pub fn downlink(
         &mut self,
         mtype: MType,
         port: u8,
-        bytes: &[u8],
+        bytes: Vec<u8>,
         keys: &Keys,
     ) -> Result<Vec<u8>> {
         let frame = Frame::new(mtype, self.dev_addr, self.fcnt_down, port, bytes)?;
-        Ok(self.sealed(&frame, keys))
+        self.sealed(&frame, keys)
     }
 
-    /// `frame` sealed, its counter spent.
-    fn sealed(&mut self, frame: &Frame, keys: &Keys) -> Vec<u8> {
-        self.fcnt_down += 1;
-        frame.seal(keys)
+    /// `frame` sealed, its counter spent; refused once the counter down is
+    /// at its last value, for a counter used twice reuses its key stream.
+    fn sealed(&mut self, frame: &Frame, keys: &Keys) -> Result<Vec<u8>> {
+        let next = self
+            .fcnt_down
+            .checked_add(1)
+            .ok_or_else(|| protocol_error("a session's frame counter down at its last value"))?;
+        let sealed = frame.seal(keys)?;
+        self.fcnt_down = next;
+        Ok(sealed)
     }
 
     /// The next Stream that arrived whole.
@@ -136,8 +143,11 @@ impl NetworkServer {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::fragment::{self, PORT_FRAGMENT, PORT_STREAM};
+    use transport::payload::patterned;
 
     const DEV_ADDR: u32 = 0x2601_1b2c;
 
@@ -149,25 +159,23 @@ mod tests {
     }
 
     fn uplink(mtype: MType, fcnt: u32, port: u8, payload: &[u8]) -> Vec<u8> {
-        Frame::new(mtype, DEV_ADDR, fcnt, port, payload)
+        Frame::new(mtype, DEV_ADDR, fcnt, port, payload.to_vec())
             .expect("frame")
             .seal(&keys())
+            .expect("sealed")
     }
 
     #[test]
     fn fragments_come_back_together_and_a_confirmed_uplink_is_answered() {
         let mut server = NetworkServer::new(DEV_ADDR);
-        let long: Vec<u8> = (0..300u32)
-            .map(|n| u8::try_from(n % 256).unwrap_or(0))
-            .collect();
+        let long = patterned(300);
         let mut answers = Vec::new();
-        for (fcnt, (port, payload)) in fragment::payloads(&long).into_iter().enumerate() {
+        for (fcnt, (port, payload)) in (0..).zip(fragment::payloads(&long)) {
             let mtype = if fcnt == 1 {
                 MType::ConfirmedUp
             } else {
                 MType::UnconfirmedUp
             };
-            let fcnt = u32::try_from(fcnt).unwrap_or(0);
             let heard = server
                 .uplink(&uplink(mtype, fcnt, port, &payload), &keys())
                 .expect("uplink")
@@ -179,9 +187,11 @@ mod tests {
             (whole.port, whole.fcnt, whole.bytes),
             (PORT_FRAGMENT, 1, long)
         );
-        assert!(server.take().is_none());
-        assert_eq!(answers.len(), 1, "one answer for one confirmed frame");
-        let ack = Frame::open(&answers[0], &keys(), 0).expect("open");
+        assert_matches!(server.take(), None);
+        let [answer] = answers.as_slice() else {
+            panic!("one answer for one confirmed frame, not {}", answers.len());
+        };
+        let ack = Frame::open(answer, &keys(), 0).expect("open");
         assert!(ack.ack && ack.mtype == MType::UnconfirmedDown && ack.fcnt == 0);
         assert_eq!(
             (ack.port, ack.payload.len()),
@@ -199,7 +209,7 @@ mod tests {
     fn a_second_gateways_copy_is_taken_once_and_a_counter_must_advance() {
         let mut server = NetworkServer::new(DEV_ADDR);
         let first = uplink(MType::UnconfirmedUp, 5, 1, b"a");
-        assert!(server.uplink(&first, &keys()).expect("first").is_some());
+        assert_matches!(server.uplink(&first, &keys()), Ok(Some(_)), "first");
         assert_eq!(
             server.uplink(&first, &keys()).expect("again"),
             None,
@@ -209,27 +219,29 @@ mod tests {
             nwk_s_key: [0x33; 16],
             ..keys()
         };
-        let foreign = Frame::new(MType::UnconfirmedUp, DEV_ADDR, 6, 1, b"z")
+        let foreign = Frame::new(MType::UnconfirmedUp, DEV_ADDR, 6, 1, b"z".to_vec())
             .expect("frame")
-            .seal(&elsewhere);
+            .seal(&elsewhere)
+            .expect("sealed");
         let heard = server
             .uplink(&foreign, &keys())
             .expect("not this session's");
         assert_eq!(heard, None, "another network's device at the same address");
         let replayed = uplink(MType::UnconfirmedUp, 5, 1, b"x");
-        assert!(server.uplink(&replayed, &keys()).is_err(), "replay");
+        assert_matches!(server.uplink(&replayed, &keys()), Err(_), "replay");
         let backwards = uplink(MType::UnconfirmedUp, 4, 1, b"a");
-        assert!(server.uplink(&backwards, &keys()).is_err(), "backwards");
+        assert_matches!(server.uplink(&backwards, &keys()), Err(_), "backwards");
         let port = uplink(MType::UnconfirmedUp, 6, 9, b"a");
-        assert!(server.uplink(&port, &keys()).is_err(), "port");
+        assert_matches!(server.uplink(&port, &keys()), Err(_), "port");
         let down = uplink(MType::UnconfirmedDown, 6, 1, b"a");
-        assert!(server.uplink(&down, &keys()).is_err(), "down");
+        assert_matches!(server.uplink(&down, &keys()), Err(_), "down");
         let flagless = uplink(MType::UnconfirmedUp, 6, 2, b"");
-        assert!(server.uplink(&flagless, &keys()).is_err(), "no flags");
-        let stranger = Frame::new(MType::UnconfirmedUp, 7, 6, 1, b"a")
+        assert_matches!(server.uplink(&flagless, &keys()), Err(_), "no flags");
+        let stranger = Frame::new(MType::UnconfirmedUp, 7, 6, 1, b"a".to_vec())
             .expect("frame")
-            .seal(&keys());
-        assert!(server.uplink(&stranger, &keys()).is_err(), "another device");
+            .seal(&keys())
+            .expect("sealed");
+        assert_matches!(server.uplink(&stranger, &keys()), Err(_), "another device");
         let next = uplink(MType::UnconfirmedUp, 6, 1, b"b");
         let heard = server
             .uplink(&next, &keys())
@@ -250,10 +262,10 @@ mod tests {
     fn a_downlink_is_sealed_for_the_device_with_its_own_counter() {
         let mut server = NetworkServer::new(DEV_ADDR);
         let first = server
-            .downlink(MType::UnconfirmedDown, 3, b"set 20", &keys())
+            .downlink(MType::UnconfirmedDown, 3, b"set 20".to_vec(), &keys())
             .expect("downlink");
         let second = server
-            .downlink(MType::ConfirmedDown, 3, b"set 21", &keys())
+            .downlink(MType::ConfirmedDown, 3, b"set 21".to_vec(), &keys())
             .expect("downlink");
         assert_eq!(Frame::open(&first, &keys(), 0).expect("open").fcnt, 0);
         let frame = Frame::open(&second, &keys(), 0).expect("open");
@@ -266,23 +278,20 @@ mod tests {
             ),
             (MType::ConfirmedDown, 3, &b"set 21"[..], 1)
         );
-        assert!(
-            server
-                .downlink(MType::UnconfirmedDown, 3, &[0; 223], &keys())
-                .is_err()
+        assert_matches!(
+            server.downlink(MType::UnconfirmedDown, 3, vec![0; 223], &keys()),
+            Err(_)
         );
-        let acknowledging = Frame::new(MType::UnconfirmedUp, DEV_ADDR, 0, 0, b"")
+        let acknowledging = Frame::new(MType::UnconfirmedUp, DEV_ADDR, 0, 0, Vec::new())
             .expect("frame")
             .acknowledging()
-            .seal(&keys());
+            .seal(&keys())
+            .expect("sealed");
         let heard = server
             .uplink(&acknowledging, &keys())
             .expect("ack")
             .expect("new");
         assert!(heard.ack, "the device acknowledged");
-        assert!(
-            server.take().is_none(),
-            "a bare acknowledgement is no Stream"
-        );
+        assert_matches!(server.take(), None, "a bare acknowledgement is no Stream");
     }
 }

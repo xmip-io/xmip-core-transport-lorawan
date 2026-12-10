@@ -191,7 +191,7 @@ impl Gateways {
             })
         });
         self.said.locked().answers.remove(&token);
-        let shown = datagram::shown(&gateway);
+        let shown = datagram::shown(gateway);
         match answered?.map(|pending| pending.answer) {
             Some(Answer::Taken) => Ok(()),
             Some(Answer::Refused(error)) => Err(TransportError::retryable(format!(
@@ -206,6 +206,10 @@ impl Gateways {
     /// What `found` finds in what the gateways said, reading the socket
     /// until it finds it or `until` comes: one reader at a time, the rest
     /// woken as each datagram is taken in.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the guard is what the condition variable waits on, dropped only for the read"
+    )]
     fn until<T>(
         &self,
         until: &Deadline,
@@ -227,34 +231,36 @@ impl Gateways {
             heard.reading = true;
             drop(heard);
             let read = datagram::received(socket, until);
-            heard = self.said.locked();
-            heard.reading = false;
-            let taken = match read {
-                Ok(Some((bytes, peer))) => Self::taken_in(&mut heard, socket, &bytes, peer),
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
+            // What was read is taken in under the lock, and answered once it
+            // is let go: a send is no wait the others should share.
+            let answers = {
+                let mut said = self.said.locked();
+                said.reading = false;
+                match &read {
+                    Ok(Some((bytes, peer))) => Self::taken_in(&mut said, bytes, *peer),
+                    Ok(None) | Err(_) => Vec::new(),
+                }
             };
             self.woken.notify_all();
-            taken?;
+            read?;
+            for (answer, peer) in &answers {
+                datagram::sent(socket, answer, *peer)?;
+            }
+            heard = self.said.locked();
         }
     }
 
-    /// One datagram from `peer` taken into `heard`, answered as the
-    /// protocol answers it. What is not the protocol's, or no gateway's to
-    /// send, is read past: a stray datagram is no Location's failure.
-    fn taken_in(
-        heard: &mut Said,
-        socket: &UdpSocket,
-        bytes: &[u8],
-        peer: SocketAddr,
-    ) -> Result<()> {
+    /// One datagram from `peer` taken into `heard`, and the answers the
+    /// protocol gives it, each with where it goes. What is not the
+    /// protocol's, or no gateway's to send, is read past: a stray datagram is
+    /// no Location's failure.
+    fn taken_in(heard: &mut Said, bytes: &[u8], peer: SocketAddr) -> Vec<(Datagram, SocketAddr)> {
         match Datagram::decode(bytes) {
             Ok(Datagram::PushData {
                 token,
                 gateway,
                 json,
             }) => {
-                datagram::sent(socket, &Datagram::PushAck { token }, peer)?;
                 for rxpk in packet::heard(&json).unwrap_or_default() {
                     let Some(dev_addr) = frame::dev_addr_of(&rxpk.data).filter(|_| rxpk.whole())
                     else {
@@ -269,7 +275,7 @@ impl Gateways {
                     kept.push_back(Uplink { gateway, rxpk });
                     heard.heard_by.insert(dev_addr, gateway);
                 }
-                Ok(())
+                vec![(Datagram::PushAck { token }, peer)]
             }
             Ok(Datagram::PullData { token, gateway }) => {
                 let moved = heard
@@ -277,11 +283,13 @@ impl Gateways {
                     .insert(gateway, peer)
                     .is_some_and(|was| was != peer);
                 heard.pulled = Some(gateway);
-                datagram::sent(socket, &Datagram::PullAck { token }, peer)?;
-                let mut again = heard.answers.values().filter(|pending| {
+                let again = heard.answers.values().filter(|pending| {
                     moved && pending.gateway == gateway && pending.answer == Answer::Waiting
                 });
-                again.try_for_each(|pending| datagram::sent(socket, &pending.resp, peer))
+                std::iter::once(Datagram::PullAck { token })
+                    .chain(again.map(|pending| pending.resp.clone()))
+                    .map(|answer| (answer, peer))
+                    .collect()
             }
             Ok(Datagram::TxAck { token, json, .. }) => {
                 if let Some(Pending { answer, .. }) = heard.answers.get_mut(&token) {
@@ -291,9 +299,9 @@ impl Gateways {
                         Err(error) => Answer::Refused(error.message),
                     };
                 }
-                Ok(())
+                Vec::new()
             }
-            Ok(_) | Err(_) => Ok(()),
+            Ok(_) | Err(_) => Vec::new(),
         }
     }
 }

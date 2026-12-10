@@ -1,5 +1,5 @@
 //! A device's side of `LoRaWAN`: its session — address, keys, counters — and
-//! what it does on the air it hears, a [`Radio`]: send a Stream up in one
+//! what it does on the air it hears, a [`Line`]: send a Stream up in one
 //! frame or in fragments, confirmed or not, and take what comes down, put
 //! back together. It is what stands behind a gateway as a node's far end,
 //! the device a node's network server talks to, written with the frame, the
@@ -17,19 +17,20 @@
 //! no ACK: acceptance is at-most-once there ([`AT_MOST_ONCE`]).
 
 use std::collections::VecDeque;
+use std::fmt::{self, NumBuffer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use transport::error::{Result, TransportError, protocol_error};
+use transport::line::Line;
 use transport::loopback::FarEnd;
 use transport::{Acknowledgement, Arrived, Taken, Verdict};
 use xcore::lock::Locked;
 
 use crate::declaration::DEFAULT_TIMEOUT;
 use crate::fragment::{self, Reassembly};
-use crate::frame::{Frame, Keys, MType};
-use crate::radio::Radio;
+use crate::frame::{Frame, Keys, MType, fcnt_high_after};
 
 /// Why an unconfirmed frame down cannot be acknowledged after the receive
 /// cycle.
@@ -69,28 +70,45 @@ impl Device {
         }
     }
 
-    fn next_fcnt_up(&self) -> u32 {
+    /// The counter the next frame up carries, spent; refused once it is at
+    /// its last value, for a counter used twice reuses its key stream.
+    fn next_fcnt_up(&self) -> Result<u32> {
         let mut fcnt = self.fcnt_up.locked();
         let next = *fcnt;
-        *fcnt += 1;
-        next
+        *fcnt = next
+            .checked_add(1)
+            .ok_or_else(|| protocol_error("a session's frame counter up at its last value"))?;
+        drop(fcnt);
+        Ok(next)
     }
 }
 
 /// One device on one radio.
 #[derive(Clone)]
 pub struct EndDevice {
-    radio: Arc<dyn Radio>,
+    radio: Arc<dyn Line>,
     device: Arc<Device>,
     confirmed: bool,
     timeout: Duration,
+}
+
+/// The radio shown by its name.
+impl fmt::Debug for EndDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EndDevice")
+            .field("radio", &self.radio.name())
+            .field("device", &self.device)
+            .field("confirmed", &self.confirmed)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl EndDevice {
     /// `device` on `radio`, sending unconfirmed and waiting
     /// [`DEFAULT_TIMEOUT`] on its receive windows.
     #[must_use]
-    pub fn new(radio: Arc<dyn Radio>, device: Arc<Device>) -> Self {
+    pub fn new(radio: Arc<dyn Line>, device: Arc<Device>) -> Self {
         Self {
             radio,
             device,
@@ -129,16 +147,12 @@ impl EndDevice {
             return Ok(None);
         };
         let mut last = self.device.fcnt_down.locked();
-        let expected = last.map_or(0, |n| n + 1);
-        let frame = Frame::open(
-            &bytes,
-            &self.device.keys,
-            u16::try_from(expected >> 16).unwrap_or(0),
-        )?;
+        let frame = Frame::open(&bytes, &self.device.keys, fcnt_high_after(*last)?)?;
         if frame.mtype.is_uplink() || frame.dev_addr != self.device.dev_addr {
             return Err(protocol_error("a frame down that is not for this device"));
         }
         *last = Some(frame.fcnt);
+        drop(last);
         Ok(Some(frame))
     }
 
@@ -155,12 +169,12 @@ impl EndDevice {
             MType::UnconfirmedUp
         };
         for (port, payload) in fragment::payloads(bytes) {
-            let fcnt = self.device.next_fcnt_up();
-            let mut frame = Frame::new(mtype, self.device.dev_addr, fcnt, port, &payload)?;
+            let fcnt = self.device.next_fcnt_up()?;
+            let mut frame = Frame::new(mtype, self.device.dev_addr, fcnt, port, payload)?;
             if self.device.ack_due.swap(false, Ordering::Relaxed) {
                 frame = frame.acknowledging();
             }
-            self.radio.transmit(&frame.seal(&self.device.keys))?;
+            self.radio.transmit(&frame.seal(&self.device.keys)?)?;
             if self.confirmed {
                 let down = self
                     .next_down()?
@@ -196,7 +210,11 @@ impl EndDevice {
             let Some(bytes) = self.device.arriving.locked().arrived(port, frame.payload)? else {
                 continue;
             };
-            let origin = format!("{}?port={port}&fcnt={fcnt}", self.origin());
+            let mut origin = self.origin();
+            origin.push_str("?port=");
+            origin.push_str(port.format_into(&mut NumBuffer::new()));
+            origin.push_str("&fcnt=");
+            origin.push_str(fcnt.format_into(&mut NumBuffer::new()));
             let acknowledgement = if mtype == MType::ConfirmedDown {
                 let device = Arc::clone(&self.device);
                 Acknowledgement::deferred(move |verdict| {
@@ -217,6 +235,7 @@ impl EndDevice {
 /// A device behind a gateway pointed at a network server: the far end of a
 /// node's `LoRaWAN` Send Location, taking the one Stream the node sends it
 /// and accepting it.
+#[derive(Debug)]
 pub struct BehindGateway {
     address: String,
     device: EndDevice,
@@ -257,6 +276,8 @@ impl FarEnd for BehindGateway {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     /// A radio whose frames down are queued by the test and whose frames up
@@ -267,16 +288,16 @@ mod tests {
         up: Mutex<Vec<Vec<u8>>>,
     }
 
-    impl Radio for Scripted {
-        fn name(&self) -> &'static str {
-            "scripted"
+    impl Line for Scripted {
+        fn name(&self) -> String {
+            "scripted".to_string()
         }
         fn transmit(&self, frame: &[u8]) -> Result<()> {
-            self.up.lock().expect("up").push(frame.to_vec());
+            self.up.locked().push(frame.to_vec());
             Ok(())
         }
         fn receive(&self, _timeout: Duration) -> Result<Option<Vec<u8>>> {
-            Ok(self.down.lock().expect("down").pop_front())
+            Ok(self.down.locked().pop_front())
         }
     }
 
@@ -289,19 +310,16 @@ mod tests {
     fn a_confirmed_frame_down_is_acknowledged_by_the_next_frame_up_only_when_accepted() {
         let radio = Arc::new(Scripted::default());
         let device = EndDevice::new(
-            Arc::clone(&radio) as Arc<dyn Radio>,
+            Arc::clone(&radio) as Arc<dyn Line>,
             Arc::new(Device::new(9, KEYS)),
         );
         let down = |fcnt, mtype| {
-            let frame = Frame::new(mtype, 9, fcnt, 1, b"set 20").expect("frame");
-            radio
-                .down
-                .lock()
-                .expect("down")
-                .push_back(frame.seal(&KEYS));
+            let frame = Frame::new(mtype, 9, fcnt, 1, b"set 20".to_vec()).expect("frame");
+            let sealed = frame.seal(&KEYS).expect("sealed");
+            radio.down.locked().push_back(sealed);
         };
         let last_up_acknowledges = || {
-            let up = radio.up.lock().expect("up").pop().expect("a frame up");
+            let up = radio.up.locked().pop().expect("a frame up");
             Frame::open(&up, &KEYS, 0).expect("open").ack
         };
         // Failed: the next frame up carries no ACK, so it is sent again.
@@ -335,31 +353,26 @@ mod tests {
             !unconfirmed.defers(),
             "an unconfirmed frame down is at-most-once"
         );
-        assert!(device.receive_one().expect("quiet").is_none(), "empty");
+        assert_matches!(device.receive_one(), Ok(None), "empty");
     }
 
     #[test]
     fn fragments_down_arrive_as_one_stream_and_a_bare_ack_as_none() {
         let radio = Arc::new(Scripted::default());
         let device = EndDevice::new(
-            Arc::clone(&radio) as Arc<dyn Radio>,
+            Arc::clone(&radio) as Arc<dyn Line>,
             Arc::new(Device::new(9, KEYS)),
         );
         let long = vec![5; 500];
-        let bare = Frame::new(MType::UnconfirmedDown, 9, 0, 0, b"").expect("bare");
-        radio
-            .down
-            .lock()
-            .expect("down")
-            .push_back(bare.acknowledging().seal(&KEYS));
-        for (fcnt, (port, payload)) in fragment::payloads(&long).into_iter().enumerate() {
-            let fcnt = u32::try_from(fcnt + 1).unwrap_or(0);
-            let frame = Frame::new(MType::UnconfirmedDown, 9, fcnt, port, &payload).expect("frame");
+        let bare = Frame::new(MType::UnconfirmedDown, 9, 0, 0, Vec::new()).expect("bare");
+        let sealed = bare.acknowledging().seal(&KEYS).expect("sealed");
+        radio.down.locked().push_back(sealed);
+        for (fcnt, (port, payload)) in (1..).zip(fragment::payloads(&long)) {
+            let frame = Frame::new(MType::UnconfirmedDown, 9, fcnt, port, payload).expect("frame");
             radio
                 .down
-                .lock()
-                .expect("down")
-                .push_back(frame.seal(&KEYS));
+                .locked()
+                .push_back(frame.seal(&KEYS).expect("sealed"));
         }
         let arrived = device.receive_one().expect("whole").expect("a Stream");
         assert_eq!(
@@ -372,9 +385,9 @@ mod tests {
     #[test]
     fn a_confirmed_frame_nobody_acknowledges_is_worth_trying_again() {
         struct Silence;
-        impl Radio for Silence {
-            fn name(&self) -> &'static str {
-                "silence"
+        impl Line for Silence {
+            fn name(&self) -> String {
+                "silence".to_string()
             }
             fn transmit(&self, _frame: &[u8]) -> Result<()> {
                 Ok(())

@@ -30,19 +30,17 @@ pub fn payloads(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
     if bytes.len() <= MAX_FRM_PAYLOAD {
         return vec![(PORT_STREAM, bytes.to_vec())];
     }
-    let count = bytes.len().div_ceil(MAX_FRAGMENT);
-    bytes
-        .chunks(MAX_FRAGMENT)
-        .enumerate()
-        .map(|(index, chunk)| {
-            let flags =
-                if index == 0 { FIRST } else { 0 } | if index + 1 == count { LAST } else { 0 };
-            let mut out = Vec::with_capacity(chunk.len() + 1);
-            out.push(flags);
-            out.extend_from_slice(chunk);
-            (PORT_FRAGMENT, out)
-        })
-        .collect()
+    let mut chunks = bytes.chunks(MAX_FRAGMENT).peekable();
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(MAX_FRAGMENT));
+    let mut flags = FIRST;
+    while let Some(chunk) = chunks.next() {
+        if chunks.peek().is_none() {
+            flags |= LAST;
+        }
+        out.push((PORT_FRAGMENT, [&[flags][..], chunk].concat()));
+        flags = 0;
+    }
+    out
 }
 
 /// The fragments of one Stream come so far.
@@ -90,6 +88,8 @@ impl Reassembly {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -97,20 +97,20 @@ mod tests {
         let short = payloads(&[7; 222]);
         assert_eq!(short, vec![(PORT_STREAM, vec![7; 222])]);
         assert_eq!(payloads(&[]), vec![(PORT_STREAM, Vec::new())]);
-        let long: Vec<u8> = (0..500u32)
-            .map(|n| u8::try_from(n % 256).unwrap_or(0))
-            .collect();
+        let long = transport::payload::patterned(500);
         let fragments = payloads(&long);
-        assert_eq!(fragments.len(), 3);
-        assert_eq!(fragments[0].0, PORT_FRAGMENT);
-        assert_eq!(fragments[0].1[0], FIRST);
-        assert_eq!(fragments[1].1[0], 0);
-        assert_eq!(fragments[2].1[0], LAST);
-        assert_eq!(fragments[2].1.len(), 1 + 500 - 2 * MAX_FRAGMENT);
+        let [(port, first), (_, middle), (_, last)] = fragments.as_slice() else {
+            panic!("three fragments, not {}", fragments.len());
+        };
+        assert_eq!(*port, PORT_FRAGMENT);
+        assert_eq!(first.first(), Some(&FIRST));
+        assert_eq!(middle.first(), Some(&0));
+        assert_eq!(last.first(), Some(&LAST));
+        assert_eq!(last.len(), 1 + 500 - 2 * MAX_FRAGMENT);
         let mut reassembly = Reassembly::default();
         let mut whole = None;
         for (port, payload) in fragments {
-            assert!(whole.is_none(), "whole only at the last");
+            assert_matches!(whole, None, "whole only at the last");
             whole = reassembly.arrived(port, payload).expect("fragment");
         }
         assert_eq!(whole, Some(long));
@@ -137,10 +137,11 @@ mod tests {
             reassembly.arrived(PORT_STREAM, Vec::new()).expect("empty"),
             Some(Vec::new())
         );
-        assert!(
-            reassembly.arrived(PORT_FRAGMENT, Vec::new()).is_err(),
+        assert_matches!(
+            reassembly.arrived(PORT_FRAGMENT, Vec::new()),
+            Err(_),
             "no flags"
         );
-        assert!(reassembly.arrived(9, vec![1]).is_err(), "port 9");
+        assert_matches!(reassembly.arrived(9, vec![1]), Err(_), "port 9");
     }
 }

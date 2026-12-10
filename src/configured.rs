@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use transport::error::Result;
+use transport::error::{Result, protocol_error};
 use transport::{Configured, Presenting, Sharing};
 use xcore::settings::{Read, Settings};
 
@@ -24,13 +24,16 @@ impl Configured for LorawanTransport {
     /// gateways pointed at `address`; nothing bound.
     fn configured(address: &str, settings: &Read) -> Result<Self> {
         // The declaration holds each within 32 bits.
-        let dev_addr = u32::try_from(settings.integer("dev_addr")).unwrap_or(0);
+        let dev_addr = u32::try_from(settings.integer("dev_addr"))
+            .map_err(|e| protocol_error(format!("a device address outside 32 bits: {e}")))?;
         let mut transport = Self::listening_at(address, dev_addr);
         if settings.optional_boolean("confirmed") == Some(true) {
             transport = transport.confirmed();
         }
         if let Some(hertz) = settings.optional_integer("frequency") {
-            transport.frequency = u32::try_from(hertz).unwrap_or(u32::MAX);
+            transport.frequency = u32::try_from(hertz).map_err(|e| {
+                protocol_error(format!("a frequency outside 32 bits of hertz: {e}"))
+            })?;
         }
         if let Some(rate) = settings.optional_text("data_rate") {
             transport.data_rate = rate.to_string();
@@ -43,11 +46,12 @@ impl Configured for LorawanTransport {
     /// count its frames together, and every Location at the address reads
     /// the gateways through one socket.
     fn shared_by(mut self, sharing: &Arc<dyn Sharing>) -> Self {
-        let bind = self.gateways.bind().to_string();
+        let bind = self.gateways.bind();
         let dev_addr = self.dev_addr;
-        self.gateways = sharing.one(&bind, || Gateways::new(&bind));
+        let gateways = sharing.one(bind, || Gateways::new(bind));
         let session = format!("{bind} {dev_addr:08x}");
         self.session = sharing.one(&session, || Mutex::new(NetworkServer::new(dev_addr)));
+        self.gateways = gateways;
         self
     }
 
@@ -81,6 +85,8 @@ impl Configured for LorawanTransport {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::Keys;
     use crate::declaration::{DEFAULT_DATA_RATE, DEFAULT_TIMEOUT, PORT};
@@ -132,7 +138,7 @@ mod tests {
         assert_eq!(received.gateways.bind(), "127.0.0.1:1702");
         assert_eq!(received.timeout, DEFAULT_TIMEOUT, "the default it declares");
         assert_eq!(received.data_rate, DEFAULT_DATA_RATE);
-        assert!(matches!(received.waiting(), transport::Waiting::Waits(_)));
+        assert_matches!(received.waiting(), transport::Waiting::Waits(_));
         let over = received.listens_over();
         assert_eq!(
             over,
@@ -145,8 +151,9 @@ mod tests {
         };
         assert!(refused.message.contains("\"confirmed\""), "{refused}");
         let wrong = addressed(&[given("data_rate", "SF6BW125")]);
-        assert!(
-            LorawanTransport::open("gateway", Applies::Send, &wrong).is_err(),
+        assert_matches!(
+            LorawanTransport::open("gateway", Applies::Send, &wrong),
+            Err(_),
             "no SF6"
         );
     }

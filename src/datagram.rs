@@ -20,6 +20,7 @@
 //! its gateways (`gateways.rs`), and the packet forwarder that stands in for
 //! a gateway where none is (`forwarder.rs`).
 
+use std::fmt;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
@@ -31,8 +32,11 @@ use crate::deadline::Deadline;
 /// The protocol version every datagram opens with.
 pub const VERSION: u8 = 2;
 
+/// The bytes of a gateway's unique identifier.
+const EUI: usize = 8;
+
 /// A gateway's unique identifier, its EUI-64, as the datagram carries it.
-pub type Eui = [u8; 8];
+pub type Eui = [u8; EUI];
 
 const PUSH_DATA: u8 = 0x00;
 const PUSH_ACK: u8 = 0x01;
@@ -43,8 +47,6 @@ const TX_ACK: u8 = 0x05;
 
 /// The version, the token and the identifier.
 const HEADER: usize = 4;
-/// The header and a gateway's identifier.
-const NAMED: usize = HEADER + 8;
 /// The most a datagram holds: one UDP payload over IPv4 (RFC 768, RFC 791).
 const MAX_DATAGRAM: usize = 65_507;
 
@@ -95,11 +97,8 @@ impl Datagram {
             } => (*token, TX_ACK, Some(gateway), json),
         };
         let [high, low] = token.to_be_bytes();
-        let mut out = Vec::with_capacity(NAMED + json.len());
-        out.extend_from_slice(&[VERSION, high, low, identifier]);
-        out.extend_from_slice(gateway.map_or(&[][..], |eui| &eui[..]));
-        out.extend_from_slice(json);
-        out
+        let gateway = gateway.map_or(&[][..], |eui| &eui[..]);
+        [&[VERSION, high, low, identifier][..], gateway, json].concat()
     }
 
     /// The datagram `bytes` are.
@@ -108,9 +107,9 @@ impl Datagram {
     /// Another version, an identifier the protocol does not have, or a
     /// datagram cut off before the gateway it names.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let [version, high, low, identifier, ..] = *bytes else {
-            return Err(protocol_error("a datagram shorter than its header"));
-        };
+        let (&[version, high, low, identifier], after) = bytes
+            .split_first_chunk::<HEADER>()
+            .ok_or_else(|| protocol_error("a datagram shorter than its header"))?;
         if version != VERSION {
             return Err(protocol_error(format!(
                 "a packet forwarder speaking version {version}; Xmip speaks version {VERSION}"
@@ -118,11 +117,10 @@ impl Datagram {
         }
         let token = u16::from_be_bytes([high, low]);
         let named = || -> Result<(Eui, Vec<u8>)> {
-            let gateway = bytes
-                .get(HEADER..NAMED)
-                .and_then(|eui| Eui::try_from(eui).ok())
+            let (gateway, json) = after
+                .split_first_chunk::<EUI>()
                 .ok_or_else(|| protocol_error("a datagram cut off before its gateway"))?;
-            Ok((gateway, bytes[NAMED..].to_vec()))
+            Ok((*gateway, json.to_vec()))
         };
         Ok(match identifier {
             PUSH_DATA => {
@@ -140,7 +138,7 @@ impl Datagram {
             },
             PULL_RESP => Self::PullResp {
                 token,
-                json: bytes[HEADER..].to_vec(),
+                json: after.to_vec(),
             },
             PULL_ACK => Self::PullAck { token },
             TX_ACK => {
@@ -161,10 +159,28 @@ impl Datagram {
 }
 
 /// A gateway's identifier as a network server shows it: sixteen
-/// hexadecimal digits, most significant first.
+/// hexadecimal digits, most significant first, written where it is shown
+/// and made into no text before.
 #[must_use]
-pub fn shown(gateway: &Eui) -> String {
-    codec::hex::encode(gateway)
+pub const fn shown(gateway: Eui) -> Shown {
+    Shown(gateway)
+}
+
+/// A gateway's identifier, shown by [`shown`].
+#[derive(Clone, Copy)]
+pub struct Shown(Eui);
+
+impl fmt::Display for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", u64::from_be_bytes(self.0))
+    }
+}
+
+/// As it is shown: a log reads the identifier, not its bytes.
+impl fmt::Debug for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
 /// `datagram` sent to `peer` from `socket`.
@@ -214,6 +230,8 @@ pub fn received(socket: &UdpSocket, until: &Deadline) -> Result<Option<(Vec<u8>,
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     const GATEWAY: Eui = [0xaa, 0x55, 0x5a, 0, 0, 0, 0, 0];
@@ -264,16 +282,18 @@ mod tests {
                 datagram
             );
         }
-        assert_eq!(shown(&GATEWAY), "aa555a0000000000");
+        assert_eq!(shown(GATEWAY).to_string(), "aa555a0000000000");
+        assert_eq!(format!("{:?}", shown(GATEWAY)), "aa555a0000000000");
     }
 
     #[test]
     fn what_is_not_this_protocol_is_refused() {
         let version = Datagram::decode(&[1, 0, 0, 0]).expect_err("version 1");
         assert!(version.message.contains("version 1"), "{version}");
-        assert!(Datagram::decode(&[2, 0, 0]).is_err(), "no identifier");
-        assert!(
-            Datagram::decode(&[2, 0, 0, 0x06]).is_err(),
+        assert_matches!(Datagram::decode(&[2, 0, 0]), Err(_), "no identifier");
+        assert_matches!(
+            Datagram::decode(&[2, 0, 0, 0x06]),
+            Err(_),
             "no such identifier"
         );
         let cut = Datagram::decode(&[2, 0, 0, PULL_DATA, 1, 2]).expect_err("cut");
@@ -285,7 +305,7 @@ mod tests {
         let clock: std::sync::Arc<dyn xcore::Clock> = std::sync::Arc::new(xcore::SystemClock);
         let (socket, address) = transport::socket::bind_udp("127.0.0.1:0", None).expect("bind");
         let quiet = received(&socket, &Deadline::after(&clock, Duration::from_millis(20)));
-        assert!(quiet.expect("read").is_none(), "nothing came");
+        assert_matches!(quiet, Ok(None), "nothing came");
         let peer = UdpSocket::bind("127.0.0.1:0").expect("peer");
         peer.send_to(&Datagram::PullAck { token: 5 }.encode(), &address)
             .expect("sent");
