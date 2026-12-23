@@ -168,7 +168,7 @@ impl EndDevice {
         } else {
             MType::UnconfirmedUp
         };
-        for (port, payload) in fragment::payloads(bytes) {
+        for (port, payload) in fragment::frames(bytes) {
             let fcnt = self.device.next_fcnt_up()?;
             let mut frame = Frame::new(mtype, self.device.dev_addr, fcnt, port, payload)?;
             if self.device.ack_due.swap(false, Ordering::Relaxed) {

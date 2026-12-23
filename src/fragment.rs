@@ -27,20 +27,27 @@ const MAX_FRAGMENT: usize = MAX_FRM_PAYLOAD - 1;
 /// or neither.
 #[must_use]
 pub fn payloads(bytes: &[u8]) -> Vec<(u8, Vec<u8>)> {
-    if bytes.len() <= MAX_FRM_PAYLOAD {
-        return vec![(PORT_STREAM, bytes.to_vec())];
-    }
-    let mut chunks = bytes.chunks(MAX_FRAGMENT).peekable();
-    let mut out = Vec::with_capacity(bytes.len().div_ceil(MAX_FRAGMENT));
-    let mut flags = FIRST;
-    while let Some(chunk) = chunks.next() {
-        if chunks.peek().is_none() {
+    frames(bytes).collect()
+}
+
+/// Build only the next frame as its predecessor is acknowledged. Even an
+/// empty Stream sends one frame. Keep the public list for callers that need it.
+pub(crate) fn frames(bytes: &[u8]) -> impl Iterator<Item = (u8, Vec<u8>)> {
+    let whole = bytes.len() <= MAX_FRM_PAYLOAD;
+    let size = if whole { MAX_FRM_PAYLOAD } else { MAX_FRAGMENT };
+    let count = bytes.len().div_ceil(size).max(1);
+    let mut chunks = bytes.chunks(size);
+    (0..count).map(move |index| {
+        let chunk = chunks.next().unwrap_or_default();
+        if whole {
+            return (PORT_STREAM, chunk.to_vec());
+        }
+        let mut flags = if index == 0 { FIRST } else { 0 };
+        if chunks.len() == 0 {
             flags |= LAST;
         }
-        out.push((PORT_FRAGMENT, [&[flags][..], chunk].concat()));
-        flags = 0;
-    }
-    out
+        (PORT_FRAGMENT, [&[flags][..], chunk].concat())
+    })
 }
 
 /// The fragments of one Stream come so far.

@@ -275,7 +275,7 @@ impl LorawanTransport {
             self.gateways.expecting(self.dev_addr);
         }
         let until = Deadline::after(&self.clock, self.timeout);
-        let mut payloads = fragment::payloads(bytes).into_iter().peekable();
+        let mut payloads = fragment::frames(bytes).peekable();
         let freq = f64::from(self.frequency) / 1_000_000.0;
         while let Some((port, payload)) = payloads.next() {
             let mtype = if self.confirmed && payloads.peek().is_none() {

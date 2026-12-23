@@ -20,6 +20,7 @@
 //! its gateways (`gateways.rs`), and the packet forwarder that stands in for
 //! a gateway where none is (`forwarder.rs`).
 
+use std::cell::RefCell;
 use std::fmt;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
@@ -47,8 +48,19 @@ const TX_ACK: u8 = 0x05;
 
 /// The version, the token and the identifier.
 const HEADER: usize = 4;
-/// The most a datagram holds: one UDP payload over IPv4 (RFC 768, RFC 791).
-const MAX_DATAGRAM: usize = 65_507;
+thread_local! {
+    // A worker reads thousands of small acknowledgements per large Stream.
+    // Keep room for a full datagram, copying only the bytes actually received.
+    static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; net::MAX_DATAGRAM]);
+}
+
+fn read_one(socket: &UdpSocket) -> std::io::Result<(Vec<u8>, SocketAddr)> {
+    BUFFER.with_borrow_mut(|buffer| {
+        let (size, peer) = socket.recv_from(buffer)?;
+        let bytes = buffer.get(..size).ok_or(ErrorKind::InvalidData)?;
+        Ok((bytes.to_vec(), peer))
+    })
+}
 
 /// One datagram, the JSON it carries as its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,7 +214,6 @@ pub fn sent(socket: &UdpSocket, datagram: &Datagram, peer: SocketAddr) -> Result
 /// # Errors
 /// Where the socket could not be read.
 pub fn received(socket: &UdpSocket, until: &Deadline) -> Result<Option<(Vec<u8>, SocketAddr)>> {
-    let mut buffer = vec![0u8; MAX_DATAGRAM];
     loop {
         let left = until.left();
         if left.is_zero() {
@@ -212,11 +223,8 @@ pub fn received(socket: &UdpSocket, until: &Deadline) -> Result<Option<(Vec<u8>,
         socket
             .set_read_timeout(Some(left.max(Duration::from_micros(1))))
             .map_err(|e| classify("setting the read timeout", &e))?;
-        match socket.recv_from(&mut buffer) {
-            Ok((read, peer)) => {
-                buffer.truncate(read);
-                return Ok(Some((buffer, peer)));
-            }
+        match read_one(socket) {
+            Ok(packet) => return Ok(Some(packet)),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(e)
                 if matches!(
