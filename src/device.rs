@@ -30,7 +30,7 @@ use xcore::lock::Locked;
 
 use crate::declaration::DEFAULT_TIMEOUT;
 use crate::fragment::{self, Reassembly};
-use crate::frame::{Frame, Keys, MType, fcnt_high_after};
+use crate::frame::{Frame, Keys, MType, high_for};
 
 /// Why an unconfirmed frame down cannot be acknowledged after the receive
 /// cycle.
@@ -147,7 +147,7 @@ impl EndDevice {
             return Ok(None);
         };
         let mut last = self.device.fcnt_down.locked();
-        let frame = Frame::open(&bytes, &self.device.keys, fcnt_high_after(*last)?)?;
+        let frame = Frame::open(&bytes, &self.device.keys, high_for(&bytes, *last)?)?;
         if frame.mtype.is_uplink() || frame.dev_addr != self.device.dev_addr {
             return Err(protocol_error("a frame down that is not for this device"));
         }

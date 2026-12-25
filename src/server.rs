@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use transport::error::{Result, protocol_error};
 
 use crate::fragment::{PORT_COMMANDS, Reassembly};
-use crate::frame::{Frame, Keys, MType, fcnt_high_after};
+use crate::frame::{Frame, Keys, MType, high_for};
 
 /// One device as its network server knows it.
 #[derive(Debug)]
@@ -65,14 +65,17 @@ impl NetworkServer {
     /// address is unique within one network alone.
     ///
     /// # Errors
-    /// A frame from another device, going the wrong way, with a counter
-    /// that does not advance, or on a port this crate does not carry; any
+    /// A frame from another device, going the wrong way, or on a port
+    /// this crate does not carry; any
     /// frame once the session's counter is at its last value.
     pub fn uplink(&mut self, bytes: &[u8], keys: &Keys) -> Result<Option<Uplink>> {
-        if bytes == self.last_up.as_slice() {
-            return Ok(None);
-        }
-        let high = fcnt_high_after(self.fcnt_up)?;
+        let repeated = self.fcnt_up.is_some() && bytes == self.last_up.as_slice();
+        let high = if repeated {
+            let [a, b, ..] = self.fcnt_up.unwrap_or_default().to_be_bytes();
+            u16::from_be_bytes([a, b])
+        } else {
+            high_for(bytes, self.fcnt_up)?
+        };
         let Ok(frame) = Frame::open(bytes, keys, high) else {
             return Ok(None);
         };
@@ -83,7 +86,12 @@ impl NetworkServer {
             return Err(protocol_error("a downlink where an uplink was due"));
         }
         if self.fcnt_up.is_some_and(|last| frame.fcnt <= last) {
-            return Err(protocol_error("a frame counter that did not advance"));
+            // A confirmed retransmission needs another answer, never a
+            // second delivery or a repeated acknowledgement of a downlink.
+            if repeated && frame.mtype.is_confirmed() {
+                return self.answer(keys, false, true).map(Some);
+            }
+            return Ok(None);
         }
         let (port, fcnt, ack) = (frame.port, frame.fcnt, frame.ack);
         if let Some(bytes) = self.arriving.arrived(port, frame.payload)? {
@@ -92,7 +100,11 @@ impl NetworkServer {
         self.fcnt_up = Some(fcnt);
         self.last_up.clear();
         self.last_up.extend_from_slice(bytes);
-        let answer = if frame.mtype.is_confirmed() {
+        self.answer(keys, ack, frame.mtype.is_confirmed()).map(Some)
+    }
+
+    fn answer(&mut self, keys: &Keys, ack: bool, confirmed: bool) -> Result<Uplink> {
+        let answer = if confirmed {
             let ack = Frame::new(
                 MType::UnconfirmedDown,
                 self.dev_addr,
@@ -104,7 +116,7 @@ impl NetworkServer {
         } else {
             None
         };
-        Ok(Some(Uplink { ack, answer }))
+        Ok(Uplink { ack, answer })
     }
 
     /// `bytes` on `port` as a frame down of type `mtype`, which keeps them,
@@ -206,6 +218,22 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_wrap_and_a_repeated_confirmation_deliver_only_once() {
+        let mut server = NetworkServer::new(DEV_ADDR);
+        server.fcnt_up = Some(0xfffe);
+        let sent = uplink(MType::ConfirmedUp, 0x10001, 1, b"once");
+        for _ in 0..2 {
+            let heard = server
+                .uplink(&sent, &keys())
+                .expect("frame")
+                .expect("answer");
+            assert!(heard.answer.is_some());
+        }
+        assert_eq!(server.take().expect("delivered").fcnt, 0x10001);
+        assert!(server.take().is_none());
+    }
+
+    #[test]
     fn a_second_gateways_copy_is_taken_once_and_a_counter_must_advance() {
         let mut server = NetworkServer::new(DEV_ADDR);
         let first = uplink(MType::UnconfirmedUp, 5, 1, b"a");
@@ -228,9 +256,9 @@ mod tests {
             .expect("not this session's");
         assert_eq!(heard, None, "another network's device at the same address");
         let replayed = uplink(MType::UnconfirmedUp, 5, 1, b"x");
-        assert_matches!(server.uplink(&replayed, &keys()), Err(_), "replay");
+        assert_matches!(server.uplink(&replayed, &keys()), Ok(None), "replay");
         let backwards = uplink(MType::UnconfirmedUp, 4, 1, b"a");
-        assert_matches!(server.uplink(&backwards, &keys()), Err(_), "backwards");
+        assert_matches!(server.uplink(&backwards, &keys()), Ok(None), "backwards");
         let port = uplink(MType::UnconfirmedUp, 6, 9, b"a");
         assert_matches!(server.uplink(&port, &keys()), Err(_), "port");
         let down = uplink(MType::UnconfirmedDown, 6, 1, b"a");

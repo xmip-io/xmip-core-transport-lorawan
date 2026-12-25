@@ -275,6 +275,24 @@ impl Frame {
     }
 }
 
+/// Select the high half for a new frame even when an intervening
+/// counter was missed. The candidate must still authenticate in `Frame::open`.
+pub(crate) fn high_for(bytes: &[u8], last: Option<u32>) -> Result<u16> {
+    let high = fcnt_high_after(last)?;
+    let Some(last) = last else {
+        return Ok(high);
+    };
+    let Some(&[_, _, _, _, _, _, low, upper]) = bytes.first_chunk::<HEAD>() else {
+        return Ok(high);
+    };
+    let candidate = u32::from(high) << 16 | u32::from(u16::from_le_bytes([low, upper]));
+    if candidate < last {
+        // At the last high half an older packet remains an older packet.
+        return Ok(high.saturating_add(1));
+    }
+    Ok(high)
+}
+
 /// The high sixteen bits of the counter of the frame after the one counted
 /// `last`, or of the first where `None`: what [`Frame::open`] is handed,
 /// the air carrying the low sixteen alone.
